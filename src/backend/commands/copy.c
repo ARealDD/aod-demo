@@ -23,6 +23,7 @@
 #include "access/xact.h"
 #include "catalog/pg_authid.h"
 #include "commands/copy.h"
+#include "commands/datagrant.h"
 #include "commands/defrem.h"
 #include "executor/executor.h"
 #include "mb/pg_wchar.h"
@@ -219,7 +220,22 @@ DoCopy(ParseState *pstate, const CopyStmt *stmt,
 		 * If RLS is not enabled for this, then just fall through to the
 		 * normal non-filtering relation handling.
 		 */
-		if (check_enable_rls(relid, InvalidOid, false) == RLS_ENABLED)
+		/*
+		 * Likewise, data grants (cell-level access control) are enforced by
+		 * the rewriter, so COPY TO must go through a query.  COPY FROM is
+		 * not supported, like other data modifications.
+		 */
+		if (DataGrantsEnforced(rel, GetUserId()))
+		{
+			if (is_from)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("COPY FROM not supported on table \"%s\" protected by data grants",
+								RelationGetRelationName(rel))));
+		}
+
+		if (check_enable_rls(relid, InvalidOid, false) == RLS_ENABLED ||
+			DataGrantsEnforced(rel, GetUserId()))
 		{
 			SelectStmt *select;
 			ColumnRef  *cr;

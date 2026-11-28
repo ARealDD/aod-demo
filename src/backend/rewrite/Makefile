@@ -13,6 +13,7 @@ top_builddir = ../../..
 include $(top_builddir)/src/Makefile.global
 
 OBJS = \
+	rewriteDataGrant.o \
 	rewriteDefine.o \
 	rewriteHandler.o \
 	rewriteManip.o \

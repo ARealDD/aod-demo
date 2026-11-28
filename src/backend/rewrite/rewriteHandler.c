@@ -39,6 +39,7 @@
 #include "rewrite/rewriteHandler.h"
 #include "rewrite/rewriteManip.h"
 #include "rewrite/rewriteSearchCycle.h"
+#include "rewrite/rewriteDataGrant.h"
 #include "rewrite/rowsecurity.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
@@ -2220,6 +2221,14 @@ fireRIRrules(Query *parsetree, List *activeRIRs)
 		 */
 		parsetree->hasRowSecurity |= context.hasRowSecurity;
 	}
+
+	/*
+	 * Apply data grants (cell-level access control).  This must come after
+	 * sub-queries have been processed, since it replaces their outer
+	 * references to this level's tables, and before row-level security
+	 * policies are added, since policy quals must see unmasked values.
+	 */
+	ApplyDataGrants(parsetree);
 
 	/*
 	 * Apply any row-level security policies.  We do this last because it

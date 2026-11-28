@@ -384,6 +384,19 @@ BEGIN ATOMIC
 END;
 
 CREATE OR REPLACE FUNCTION
+  pg_create_data_grant(grant_name name, rel regclass, grantee text,
+                       cols text[] DEFAULT NULL, qual text DEFAULT NULL,
+                       except_cols boolean DEFAULT false)
+  RETURNS oid LANGUAGE internal VOLATILE PARALLEL UNSAFE
+  AS 'pg_create_data_grant';
+
+CREATE OR REPLACE FUNCTION
+  pg_create_data_filter(filter_name name, rel regclass, grantee text,
+                        keep_cols text[] DEFAULT NULL, qual text DEFAULT NULL)
+  RETURNS oid LANGUAGE internal VOLATILE PARALLEL UNSAFE
+  AS 'pg_create_data_filter';
+
+CREATE OR REPLACE FUNCTION
   pg_backup_start(label text, fast boolean DEFAULT false)
   RETURNS pg_lsn STRICT VOLATILE LANGUAGE internal AS 'pg_backup_start'
   PARALLEL RESTRICTED;

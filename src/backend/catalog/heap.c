@@ -54,6 +54,7 @@
 #include "catalog/pg_tablespace.h"
 #include "catalog/pg_type.h"
 #include "catalog/storage.h"
+#include "commands/datagrant.h"
 #include "commands/tablecmds.h"
 #include "commands/typecmds.h"
 #include "common/int.h"
@@ -1931,6 +1932,11 @@ heap_drop_with_catalog(Oid relid)
 	 * remove inheritance information
 	 */
 	RelationRemoveInheritance(relid);
+
+	/*
+	 * remove data grants (not tracked in pg_depend)
+	 */
+	RemoveDataGrantsForRelation(relid);
 
 	/*
 	 * delete statistics

@@ -122,6 +122,15 @@ static relopt_bool boolRelOpts[] =
 	},
 	{
 		{
+			"data_grants_only",
+			"Restrict access to this table to what its data grants allow (cell-level access control)",
+			RELOPT_KIND_HEAP,
+			AccessExclusiveLock
+		},
+		false
+	},
+	{
+		{
 			"fastupdate",
 			"Enables \"fast update\" feature for this GIN index",
 			RELOPT_KIND_GIN,
@@ -1908,6 +1917,8 @@ default_reloptions(Datum reloptions, bool validate, relopt_kind kind)
 		offsetof(StdRdOptions, autovacuum) + offsetof(AutoVacOpts, analyze_scale_factor)},
 		{"user_catalog_table", RELOPT_TYPE_BOOL,
 		offsetof(StdRdOptions, user_catalog_table)},
+		{"data_grants_only", RELOPT_TYPE_BOOL,
+		offsetof(StdRdOptions, data_grants_only)},
 		{"parallel_workers", RELOPT_TYPE_INT,
 		offsetof(StdRdOptions, parallel_workers)},
 		{"vacuum_index_cleanup", RELOPT_TYPE_ENUM,

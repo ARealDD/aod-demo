@@ -344,6 +344,7 @@ typedef struct StdRdOptions
 	int			toast_tuple_target; /* target for tuple toasting */
 	AutoVacOpts autovacuum;		/* autovacuum-related options */
 	bool		user_catalog_table; /* use as an additional catalog relation */
+	bool		data_grants_only;	/* enforce data grants (cell-level ACL) */
 	int			parallel_workers;	/* max number of parallel workers */
 	StdRdOptIndexCleanup vacuum_index_cleanup;	/* controls index vacuuming */
 	bool		vacuum_truncate;	/* enables vacuum to truncate a relation */
@@ -399,6 +400,13 @@ typedef struct StdRdOptions
 	 ((relation)->rd_rel->relkind == RELKIND_RELATION || \
 	  (relation)->rd_rel->relkind == RELKIND_MATVIEW) ? \
 	 ((StdRdOptions *) (relation)->rd_options)->user_catalog_table : false)
+
+/*
+ * RelationHasDataGrantsOnly
+ *		Returns whether data grants are enforced on the relation
+ *		(the "data_grants_only" reloption).  Only plain tables support it.
+ */
+#define RelationHasDataGrantsOnly(relation) 	((relation)->rd_options && 	 (relation)->rd_rel->relkind == RELKIND_RELATION ? 	 ((StdRdOptions *) (relation)->rd_options)->data_grants_only : false)
 
 /*
  * RelationGetParallelWorkers

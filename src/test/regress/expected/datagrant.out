@@ -1,0 +1,552 @@
+--
+-- DATAGRANT
+-- Cell-level access control: data grants (rows x columns rectangles,
+-- combined with OR) and data filters (combined with AND).
+--
+CREATE ROLE regress_dg_user;
+CREATE ROLE regress_dg_mgr;
+CREATE ROLE regress_dg_boss IN ROLE regress_dg_mgr;
+CREATE ROLE regress_dg_none;
+CREATE TABLE dg_t (id int PRIMARY KEY, x int, y int, a text, b text, c text);
+INSERT INTO dg_t VALUES
+  (1,  1, -1, 'a1', 'b1', 'c1'),
+  (2, -1,  1, 'a2', 'b2', 'c2'),
+  (3,  1,  1, 'a3', 'b3', 'c3'),
+  (4, -1, -1, 'a4', 'b4', 'c4'),
+  (5, NULL, 1, 'a5', 'b5', 'c5'),
+  (6,  1, -1, 'a6', NULL, 'c6');
+CREATE TABLE dg_u (b text);
+INSERT INTO dg_u VALUES ('b1'), ('b2'), ('zz');
+GRANT SELECT, INSERT, UPDATE, DELETE ON dg_t, dg_u TO PUBLIC;
+CREATE FUNCTION dg_leak(text) RETURNS bool LANGUAGE plpgsql COST 0.0000001
+  AS $$ BEGIN RAISE NOTICE 'saw %', $1; RETURN true; END $$;
+-- Two rectangles: G1 = {id,a,b} x (x > 0), G2 = {id,a,c} x (y > 0)
+SELECT pg_create_data_grant('g1', 'dg_t', 'regress_dg_user', '{id,a,b}', 'x > 0') > 0 AS ok;
+ ok 
+----
+ t
+(1 row)
+
+SELECT pg_create_data_grant('g2', 'dg_t', 'regress_dg_user', '{id,a,c}', 'y > 0') > 0 AS ok;
+ ok 
+----
+ t
+(1 row)
+
+-- A manager role sees everything
+SELECT pg_create_data_grant('g_mgr', 'dg_t', 'regress_dg_mgr') > 0 AS ok;
+ ok 
+----
+ t
+(1 row)
+
+SELECT dgname, dgkind, dgrole::regrole, dgexcept, dgcols
+  FROM pg_datagrant WHERE dgrelid = 'dg_t'::regclass ORDER BY dgname;
+ dgname | dgkind |     dgrole      | dgexcept | dgcols  
+--------+--------+-----------------+----------+---------
+ g1     | g      | regress_dg_user | f        | {1,4,5}
+ g2     | g      | regress_dg_user | f        | {1,4,6}
+ g_mgr  | g      | regress_dg_mgr  | f        | 
+(3 rows)
+
+-- Not enforced until data_grants_only is set
+SET ROLE regress_dg_user;
+SELECT count(*) FROM dg_t;
+ count 
+-------
+     6
+(1 row)
+
+RESET ROLE;
+ALTER TABLE dg_t SET (data_grants_only = on);
+-- The owner (and superusers) are exempt
+SELECT * FROM dg_t ORDER BY id;
+ id | x  | y  | a  | b  | c  
+----+----+----+----+----+----
+  1 |  1 | -1 | a1 | b1 | c1
+  2 | -1 |  1 | a2 | b2 | c2
+  3 |  1 |  1 | a3 | b3 | c3
+  4 | -1 | -1 | a4 | b4 | c4
+  5 |    |  1 | a5 | b5 | c5
+  6 |  1 | -1 | a6 |    | c6
+(6 rows)
+
+-- The union of the two rectangles, projected column by column:
+-- x, y are covered by no grant (NULL); id, a by both (visible on all rows);
+-- b only where x > 0, c only where y > 0; row 4 matches neither grant.
+SET ROLE regress_dg_user;
+SELECT * FROM dg_t ORDER BY id;
+ id | x | y | a  | b  | c  
+----+---+---+----+----+----
+  1 |   |   | a1 | b1 | 
+  2 |   |   | a2 |    | c2
+  3 |   |   | a3 | b3 | c3
+  5 |   |   | a5 |    | c5
+  6 |   |   | a6 |    | 
+(5 rows)
+
+-- Signature simplification: id and a are not wrapped, x and y are constants
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM dg_t;
+                                                                QUERY PLAN                                                                 
+-------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on public.dg_t
+   Output: id, NULL::integer, NULL::integer, a, CASE WHEN (x > 0) THEN b ELSE NULL::text END, CASE WHEN (y > 0) THEN c ELSE NULL::text END
+   Filter: ((dg_t.x > 0) OR (dg_t.y > 0))
+(3 rows)
+
+-- Telling masked NULLs from real NULLs (row 6 has a real NULL in b)
+SELECT id, b, is_column_authorized(b) AS b_ok, c, is_column_authorized(c) AS c_ok,
+       is_column_authorized(id) AS id_ok, is_column_authorized(x) AS x_ok
+  FROM dg_t ORDER BY id;
+ id | b  | b_ok | c  | c_ok | id_ok | x_ok 
+----+----+------+----+------+-------+------
+  1 | b1 | t    |    | f    | t     | f
+  2 |    | f    | c2 | t    | t     | f
+  3 | b3 | t    | c3 | t    | t     | f
+  5 |    | f    | c5 | t    | t     | f
+  6 |    | t    |    | f    | t     | f
+(5 rows)
+
+-- Filtering on what one can do, not only what one can see
+SELECT id FROM dg_t WHERE is_column_authorized(c) ORDER BY id;
+ id 
+----
+  2
+  3
+  5
+(3 rows)
+
+-- Masking happens when the table is read: predicates, ordering, joins and
+-- grouping only ever see masked values
+SELECT id FROM dg_t WHERE b = 'b2';
+ id 
+----
+(0 rows)
+
+SELECT id FROM dg_t WHERE x = -1;
+ id 
+----
+(0 rows)
+
+SELECT id, b FROM dg_t ORDER BY b NULLS FIRST, id;
+ id | b  
+----+----
+  2 | 
+  5 | 
+  6 | 
+  1 | b1
+  3 | b3
+(5 rows)
+
+SELECT u.b FROM dg_u u JOIN dg_t t ON t.b = u.b ORDER BY 1;
+ b  
+----
+ b1
+(1 row)
+
+SELECT c, count(*) FROM dg_t GROUP BY c ORDER BY c;
+ c  | count 
+----+-------
+ c2 |     1
+ c3 |     1
+ c5 |     1
+    |     2
+(4 rows)
+
+SELECT count(*), count(b), count(c), count(x) FROM dg_t;
+ count | count | count | count 
+-------+-------+-------+-------
+     5 |     2 |     3 |     0
+(1 row)
+
+-- A leaky function only sees masked values, and only rows passing R
+SELECT id FROM dg_t WHERE dg_leak(a || '/' || coalesce(b, '-')) ORDER BY id;
+NOTICE:  saw a1/b1
+NOTICE:  saw a2/-
+NOTICE:  saw a3/b3
+NOTICE:  saw a5/-
+NOTICE:  saw a6/-
+ id 
+----
+  1
+  2
+  3
+  5
+  6
+(5 rows)
+
+-- Sub-queries, CTEs, outer references, whole-row references, joins
+SELECT s.id, s.b FROM (SELECT * FROM dg_t) s ORDER BY 1;
+ id | b  
+----+----
+  1 | b1
+  2 | 
+  3 | b3
+  5 | 
+  6 | 
+(5 rows)
+
+WITH w AS (SELECT * FROM dg_t) SELECT id, c FROM w ORDER BY 1;
+ id | c  
+----+----
+  1 | 
+  2 | c2
+  3 | c3
+  5 | c5
+  6 | 
+(5 rows)
+
+SELECT t.id, (SELECT count(*) FROM dg_u u WHERE u.b = t.b) AS n
+  FROM dg_t t ORDER BY 1;
+ id | n 
+----+---
+  1 | 1
+  2 | 0
+  3 | 0
+  5 | 0
+  6 | 0
+(5 rows)
+
+SELECT u.b FROM dg_u u WHERE EXISTS (SELECT 1 FROM dg_t t WHERE t.b = u.b)
+  ORDER BY 1;
+ b  
+----
+ b1
+(1 row)
+
+SELECT row_to_json(t) FROM dg_t t ORDER BY id;
+                      row_to_json                      
+-------------------------------------------------------
+ {"id":1,"x":null,"y":null,"a":"a1","b":"b1","c":null}
+ {"id":2,"x":null,"y":null,"a":"a2","b":null,"c":"c2"}
+ {"id":3,"x":null,"y":null,"a":"a3","b":"b3","c":"c3"}
+ {"id":5,"x":null,"y":null,"a":"a5","b":null,"c":"c5"}
+ {"id":6,"x":null,"y":null,"a":"a6","b":null,"c":null}
+(5 rows)
+
+SELECT u.b, t.c, t IS NULL AS t_null, row_to_json(t)
+  FROM dg_u u LEFT JOIN dg_t t ON t.b = u.b ORDER BY 1;
+ b  | c | t_null |                      row_to_json                      
+----+---+--------+-------------------------------------------------------
+ b1 |   | f      | {"id":1,"x":null,"y":null,"a":"a1","b":"b1","c":null}
+ b2 |   | t      | 
+ zz |   | t      | 
+(3 rows)
+
+SELECT * FROM dg_t JOIN dg_u USING (b) ORDER BY id;
+ b  | id | x | y | a  | c 
+----+----+---+---+----+---
+ b1 |  1 |   |   | a1 | 
+(1 row)
+
+SELECT id, t2.c FROM dg_t t1 JOIN LATERAL (SELECT t1.c) t2 ON true ORDER BY id;
+ id | c  
+----+----
+  1 | 
+  2 | c2
+  3 | c3
+  5 | c5
+  6 | 
+(5 rows)
+
+-- Unprotected tables: is_column_authorized is always true
+SELECT b, is_column_authorized(b) FROM dg_u ORDER BY b;
+ b  | is_column_authorized 
+----+----------------------
+ b1 | t
+ b2 | t
+ zz | t
+(3 rows)
+
+-- ... and its argument must be a column
+SELECT is_column_authorized(b || 'x') FROM dg_t;
+ERROR:  argument of is_column_authorized must be a column of a table referenced directly in the query
+RESET ROLE;
+-- Views: a default view runs with its owner's rights (here exempt),
+-- a security_invoker view with the caller's
+CREATE VIEW dg_v_owner AS SELECT id, b, c FROM dg_t;
+CREATE VIEW dg_v_invoker WITH (security_invoker) AS SELECT id, b, c FROM dg_t;
+GRANT SELECT ON dg_v_owner, dg_v_invoker TO PUBLIC;
+SET ROLE regress_dg_user;
+SELECT * FROM dg_v_owner ORDER BY id;
+ id | b  | c  
+----+----+----
+  1 | b1 | c1
+  2 | b2 | c2
+  3 | b3 | c3
+  4 | b4 | c4
+  5 | b5 | c5
+  6 |    | c6
+(6 rows)
+
+SELECT * FROM dg_v_invoker ORDER BY id;
+ id | b  | c  
+----+----+----
+  1 | b1 | 
+  2 |    | c2
+  3 | b3 | c3
+  5 |    | c5
+  6 |    | 
+(5 rows)
+
+-- is_column_authorized only accepts direct table columns (not view columns)
+SELECT is_column_authorized(c) FROM dg_v_invoker;
+ERROR:  argument of is_column_authorized must be a column of a table referenced directly in the query
+RESET ROLE;
+-- Role membership: regress_dg_boss inherits g_mgr
+SET ROLE regress_dg_boss;
+SELECT * FROM dg_t ORDER BY id;
+ id | x  | y  | a  | b  | c  
+----+----+----+----+----+----
+  1 |  1 | -1 | a1 | b1 | c1
+  2 | -1 |  1 | a2 | b2 | c2
+  3 |  1 |  1 | a3 | b3 | c3
+  4 | -1 | -1 | a4 | b4 | c4
+  5 |    |  1 | a5 | b5 | c5
+  6 |  1 | -1 | a6 |    | c6
+(6 rows)
+
+-- No grant at all: no rows
+SET ROLE regress_dg_none;
+SELECT count(*) FROM dg_t;
+ count 
+-------
+     0
+(1 row)
+
+RESET ROLE;
+-- Filters narrow rows and keep only the listed columns
+SELECT pg_create_data_filter('f1', 'dg_t', 'regress_dg_user', '{id,a,c}', 'id <> 3') > 0 AS ok;
+ ok 
+----
+ t
+(1 row)
+
+SET ROLE regress_dg_user;
+SELECT * FROM dg_t ORDER BY id;
+ id | x | y | a  | b | c  
+----+---+---+----+---+----
+  1 |   |   | a1 |   | 
+  2 |   |   | a2 |   | c2
+  5 |   |   | a5 |   | c5
+  6 |   |   | a6 |   | 
+(4 rows)
+
+RESET ROLE;
+SELECT pg_drop_data_grant('f1', 'dg_t');
+ pg_drop_data_grant 
+--------------------
+ 
+(1 row)
+
+-- Cached plans follow the current role and grant changes
+PREPARE q AS SELECT id, b, c FROM dg_t ORDER BY id;
+EXECUTE q;
+ id | b  | c  
+----+----+----
+  1 | b1 | c1
+  2 | b2 | c2
+  3 | b3 | c3
+  4 | b4 | c4
+  5 | b5 | c5
+  6 |    | c6
+(6 rows)
+
+SET ROLE regress_dg_user;
+EXECUTE q;
+ id | b  | c  
+----+----+----
+  1 | b1 | 
+  2 |    | c2
+  3 | b3 | c3
+  5 |    | c5
+  6 |    | 
+(5 rows)
+
+RESET ROLE;
+SELECT pg_drop_data_grant('g2', 'dg_t');
+ pg_drop_data_grant 
+--------------------
+ 
+(1 row)
+
+SET ROLE regress_dg_user;
+EXECUTE q;
+ id | b  | c 
+----+----+---
+  1 | b1 | 
+  3 | b3 | 
+  6 |    | 
+(3 rows)
+
+RESET ROLE;
+EXECUTE q;
+ id | b  | c  
+----+----+----
+  1 | b1 | c1
+  2 | b2 | c2
+  3 | b3 | c3
+  4 | b4 | c4
+  5 | b5 | c5
+  6 |    | c6
+(6 rows)
+
+DEALLOCATE q;
+SELECT pg_create_data_grant('g2', 'dg_t', 'regress_dg_user', '{id,a,c}', 'y > 0') > 0 AS ok;
+ ok 
+----
+ t
+(1 row)
+
+-- Implication: G3 = {id,v} x (k > 0), G4 = {id,w} x (k > 10).
+-- v needs no masking because k > 10 implies k > 0; w does.
+CREATE TABLE dg_s (id int, k int, v text, w text);
+INSERT INTO dg_s VALUES (1, 5, 'v1', 'w1'), (2, 20, 'v2', 'w2'), (3, -1, 'v3', 'w3');
+GRANT SELECT ON dg_s TO PUBLIC;
+ALTER TABLE dg_s SET (data_grants_only = on);
+SELECT pg_create_data_grant('g3', 'dg_s', 'regress_dg_user', '{id,v}', 'k > 0') > 0 AS ok;
+ ok 
+----
+ t
+(1 row)
+
+SELECT pg_create_data_grant('g4', 'dg_s', 'regress_dg_user', '{id,w}', 'k > 10') > 0 AS ok;
+ ok 
+----
+ t
+(1 row)
+
+-- "All columns except k"
+SELECT pg_create_data_grant('g5', 'dg_s', 'regress_dg_mgr', '{k}', NULL, true) > 0 AS ok;
+ ok 
+----
+ t
+(1 row)
+
+SET ROLE regress_dg_user;
+EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM dg_s;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Seq Scan on public.dg_s
+   Output: id, NULL::integer, v, CASE WHEN (k > 10) THEN w ELSE NULL::text END
+   Filter: ((dg_s.k > 0) OR (dg_s.k > 10))
+(3 rows)
+
+SELECT * FROM dg_s ORDER BY id;
+ id | k | v  | w  
+----+---+----+----
+  1 |   | v1 | 
+  2 |   | v2 | w2
+(2 rows)
+
+SET ROLE regress_dg_boss;
+SELECT * FROM dg_s ORDER BY id;
+ id | k | v  | w  
+----+---+----+----
+  1 |   | v1 | w1
+  2 |   | v2 | w2
+  3 |   | v3 | w3
+(3 rows)
+
+RESET ROLE;
+-- Data modification on protected tables is not supported (yet) ...
+SET ROLE regress_dg_user;
+UPDATE dg_t SET a = 'z';
+ERROR:  data modification is not supported on table "dg_t" protected by data grants
+DELETE FROM dg_t;
+ERROR:  data modification is not supported on table "dg_t" protected by data grants
+INSERT INTO dg_t VALUES (9, 1, 1, 'a9', 'b9', 'c9');
+ERROR:  data modification is not supported on table "dg_t" protected by data grants
+COPY dg_t FROM stdin;
+ERROR:  COPY FROM not supported on table "dg_t" protected by data grants
+-- ... but reading them as a source is, with masked values
+INSERT INTO dg_u SELECT b FROM dg_t WHERE id IN (1, 2);
+SELECT * FROM dg_u ORDER BY b NULLS FIRST;
+ b  
+----
+ 
+ b1
+ b1
+ b2
+ zz
+(5 rows)
+
+CREATE TEMP TABLE dg_copy AS SELECT * FROM dg_t;
+SELECT * FROM dg_copy ORDER BY id;
+ id | x | y | a  | b  | c  
+----+---+---+----+----+----
+  1 |   |   | a1 | b1 | 
+  2 |   |   | a2 |    | c2
+  3 |   |   | a3 | b3 | c3
+  5 |   |   | a5 |    | c5
+  6 |   |   | a6 |    | 
+(5 rows)
+
+COPY dg_t TO stdout;
+1	\N	\N	a1	b1	\N
+2	\N	\N	a2	\N	c2
+3	\N	\N	a3	b3	c3
+5	\N	\N	a5	\N	c5
+6	\N	\N	a6	\N	\N
+COPY dg_t (id, c) TO stdout;
+1	\N
+2	c2
+3	c3
+5	c5
+6	\N
+RESET ROLE;
+-- Registration checks
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, 'x > (SELECT 0)');
+ERROR:  data grant predicate must not contain sub-queries
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, 'x > random()');
+ERROR:  data grant predicate must not contain volatile functions
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, 'count(*) > 0');
+ERROR:  aggregate functions are not allowed in policy expressions
+LINE 1: SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, '...
+        ^
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, 'x > 0; DROP TABLE dg_t');
+ERROR:  syntax error at or near ";"
+LINE 1: SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, '...
+             ^
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, 'x > 0 FROM dg_u');
+ERROR:  data grant predicate must be a single boolean expression
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, 'nope > 0');
+ERROR:  column "nope" does not exist
+LINE 1: SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, '...
+        ^
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', '{nope}');
+ERROR:  column "nope" of relation "dg_t" does not exist
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', '{ctid}');
+ERROR:  system column "ctid" cannot be used in a data grant
+SELECT pg_create_data_grant('bad', 'dg_v_owner', 'public');
+ERROR:  data grants are only supported on plain tables
+DETAIL:  "dg_v_owner" is not a plain table.
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, NULL, true);
+ERROR:  except_cols requires a column list
+SELECT pg_create_data_grant('g1', 'dg_t', 'public');
+ERROR:  data grant "g1" for table "dg_t" already exists
+SELECT pg_drop_data_grant('nope', 'dg_t');
+ERROR:  data grant "nope" for table "dg_t" does not exist
+SET ROLE regress_dg_user;
+SELECT pg_create_data_grant('bad', 'dg_t', 'public');
+ERROR:  must be owner of table dg_t
+RESET ROLE;
+-- Grants are not tracked in pg_depend: a predicate on a dropped column
+-- fails when used
+ALTER TABLE dg_s DROP COLUMN k;
+SET ROLE regress_dg_user;
+SELECT * FROM dg_s;
+ERROR:  data grant "g3" on table "dg_s" references a column that was dropped or changed type
+RESET ROLE;
+-- Grants go away with their table
+DROP TABLE dg_copy;
+DROP VIEW dg_v_owner, dg_v_invoker;
+DROP TABLE dg_t, dg_s, dg_u;
+SELECT count(*) FROM pg_datagrant;
+ count 
+-------
+     0
+(1 row)
+
+DROP FUNCTION dg_leak(text);
+DROP ROLE regress_dg_user, regress_dg_boss, regress_dg_mgr, regress_dg_none;

@@ -16,6 +16,7 @@ backend_sources += files(
   'copyfromparse.c',
   'copyto.c',
   'createas.c',
+  'datagrant.c',
   'dbcommands.c',
   'define.c',
   'discard.c',

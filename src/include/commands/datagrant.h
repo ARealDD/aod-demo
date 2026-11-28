@@ -1,0 +1,30 @@
+/*-------------------------------------------------------------------------
+ *
+ * datagrant.h
+ *	  Data grants and data filters (cell-level access control).
+ *
+ * src/include/commands/datagrant.h
+ *
+ *-------------------------------------------------------------------------
+ */
+#ifndef DATAGRANT_H
+#define DATAGRANT_H
+
+#include "nodes/bitmapset.h"
+#include "nodes/primnodes.h"
+#include "utils/relcache.h"
+
+/* A data grant or filter that applies to the current user */
+typedef struct DataGrantEntry
+{
+	char	   *name;
+	char		kind;			/* DATAGRANT_KIND_GRANT or _FILTER */
+	Bitmapset  *cols;			/* covered (grant) / kept (filter) attnums */
+	Expr	   *qual;			/* row predicate, Vars numbered 1; NULL = true */
+} DataGrantEntry;
+
+extern bool DataGrantsEnforced(Relation rel, Oid user_id);
+extern List *GetDataGrantsForUser(Relation rel, Oid user_id);
+extern void RemoveDataGrantsForRelation(Oid relid);
+
+#endif							/* DATAGRANT_H */
