@@ -262,6 +262,15 @@ ApplyDataGrants(Query *parsetree)
 				}
 
 				any_masks |= get_op(info, DGOP_SELECT)->has_masks;
+
+				/*
+				 * RETURNING must also hide rows that are no longer readable
+				 * after the modification, even if no column is masked.
+				 */
+				if (rt_index == parsetree->resultRelation &&
+					parsetree->returningList != NIL &&
+					get_op(info, DGOP_SELECT)->rowqual != NULL)
+					any_masks = true;
 			}
 		}
 		table_close(rel, NoLock);
@@ -943,7 +952,11 @@ datagrant_mutator(Node *node, datagrant_mutator_context *ctx)
 		Var		   *var = (Var *) node;
 		DataGrantRteInfo *info = lookup_info(ctx, var);
 
-		if (info && info->enforced && get_op(info, DGOP_SELECT)->has_masks)
+		if (info && info->enforced &&
+			(get_op(info, DGOP_SELECT)->has_masks ||
+			 (ctx->mode == DGM_RETURNING &&
+			  info->rt_index == ctx->result_relation &&
+			  get_op(info, DGOP_SELECT)->rowqual != NULL)))
 		{
 			Var		   *var0 = copyObject(var);
 			Node	   *newnode;

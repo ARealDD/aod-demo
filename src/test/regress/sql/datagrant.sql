@@ -275,6 +275,21 @@ MERGE INTO dg_w USING (VALUES (1)) v(x) ON dg_w.id = v.x
 RESET ROLE;
 SELECT * FROM dg_w ORDER BY id;
 
+-- RETURNING hides a row that is no longer readable after the update, even
+-- when no column is masked
+CREATE TABLE dg_r (id int, status text, note text);
+INSERT INTO dg_r VALUES (1, 'open', 'n1');
+GRANT SELECT, UPDATE ON dg_r TO PUBLIC;
+ALTER TABLE dg_r SET (data_grants_only = on);
+SELECT pg_create_data_grant('gs', 'dg_r', 'regress_dg_user', 'SELECT', $$status = 'open'$$);
+SELECT pg_create_data_grant('gu', 'dg_r', 'regress_dg_user', 'UPDATE (status)');
+SET ROLE regress_dg_user;
+BEGIN;
+UPDATE dg_r SET status = 'closed' RETURNING *;
+ROLLBACK;
+RESET ROLE;
+DROP TABLE dg_r;
+
 -- Updates through a security_invoker view are checked like direct ones
 CREATE VIEW dg_wv WITH (security_invoker) AS SELECT * FROM dg_w;
 GRANT SELECT, UPDATE ON dg_wv TO PUBLIC;
