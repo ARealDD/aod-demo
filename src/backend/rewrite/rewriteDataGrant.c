@@ -6,11 +6,14 @@
  * For an operation op (SELECT, INSERT, UPDATE, DELETE) on a table T
  * protected by data grants:
  *
- *		R^op(r)   = (OR { P_i(r) : op in grant i }) AND (AND_j Q_j(r))
+ *		R^op(r)   = (OR { P_i(r) : op in grant i }) [AND (AND_j Q_j(r))]
  *		V_c^op(r) = OR { P_i(r) : op in grant i, c in C_i^op }
  *
  * where grant i authorizes op on columns C_i^op for rows satisfying P_i,
- * and filter j keeps columns C'_j on rows satisfying Q_j (for every op).
+ * and filter j keeps columns C'_j on rows satisfying Q_j.  As in Oracle,
+ * filters only apply to SELECT (the filter part is absent from R^op for
+ * other operations); they still narrow UPDATE and DELETE indirectly, since
+ * only rows passing R^SELECT can be modified.
  *
  * Reading: the user sees a "table with holes": rows with R^SELECT, and each
  * column c replaced by NULL where V_c^SELECT is false.  R^SELECT is added to
@@ -109,8 +112,9 @@ typedef struct DataGrantRteInfo
 	int			natts;
 	TupleDesc	tupdesc;
 	List	   *entries;		/* DataGrantEntry, Vars renumbered */
-	List	   *filterquals;	/* filter predicates */
-	Bitmapset  *kept;			/* columns kept by every filter */
+	List	   *filterquals;	/* filter predicates (SELECT only) */
+	Bitmapset  *allcols;		/* non-dropped columns */
+	Bitmapset  *kept;			/* columns kept by every filter (SELECT) */
 	DataGrantOpInfo ops[DGOP_COUNT];
 } DataGrantRteInfo;
 
@@ -244,9 +248,10 @@ ApplyDataGrants(Query *parsetree)
 				for (int i = 0; i < tupdesc->natts; i++)
 				{
 					if (!TupleDescAttr(tupdesc, i)->attisdropped)
-						info->kept = bms_add_member(info->kept, i + 1);
+						info->allcols = bms_add_member(info->allcols, i + 1);
 				}
 
+				info->kept = bms_copy(info->allcols);
 				info->entries = GetDataGrantsForUser(rel, user_id);
 				foreach_ptr(DataGrantEntry, e, info->entries)
 				{
@@ -430,7 +435,6 @@ add_write_conditions(Query *parsetree, DataGrantRteInfo *info,
 	}
 	if (op != DGOP_DELETE)
 	{
-		post = list_concat(post, copyObject(info->filterquals));
 		if (opinfo->grantqual)
 			post = list_append_unique(post, copyObject(opinfo->grantqual));
 	}
@@ -495,6 +499,8 @@ get_op(DataGrantRteInfo *info, DataGrantOp op)
 	List	   *grants = NIL;
 	List	   *gquals = NIL;
 	List	   *sigcache = NIL;
+	List	   *filterquals;
+	Bitmapset  *kept;
 	bool		any_true = false;
 	int			ngrants;
 	ListCell   *lc;
@@ -502,6 +508,10 @@ get_op(DataGrantRteInfo *info, DataGrantOp op)
 	if (opinfo->computed)
 		return opinfo;
 	opinfo->computed = true;
+
+	/* Filters only apply to SELECT */
+	filterquals = (op == DGOP_SELECT) ? info->filterquals : NIL;
+	kept = (op == DGOP_SELECT) ? info->kept : info->allcols;
 
 	opinfo->colnull = palloc0(sizeof(bool) * (info->natts + 1));
 	opinfo->colcond = palloc0(sizeof(Expr *) * (info->natts + 1));
@@ -529,7 +539,7 @@ get_op(DataGrantRteInfo *info, DataGrantOp op)
 			(Expr *) linitial(gquals) : makeBoolExpr(OR_EXPR, gquals, -1);
 	opinfo->rowqual = make_and(list_concat(opinfo->grantqual ?
 										   list_make1(opinfo->grantqual) : NIL,
-										   list_copy(info->filterquals)));
+										   list_copy(filterquals)));
 
 	/* Column conditions */
 	for (int attno = 1; attno <= info->natts; attno++)
@@ -542,7 +552,7 @@ get_op(DataGrantRteInfo *info, DataGrantOp op)
 		if (TupleDescAttr(info->tupdesc, attno - 1)->attisdropped)
 			continue;
 
-		if (!bms_is_member(attno, info->kept) || ngrants == 0)
+		if (!bms_is_member(attno, kept) || ngrants == 0)
 		{
 			opinfo->colnull[attno] = true;
 			opinfo->has_masks = true;
@@ -581,7 +591,7 @@ get_op(DataGrantRteInfo *info, DataGrantOp op)
 		{
 			SigCondition *sc = palloc(sizeof(SigCondition));
 
-			cond = column_condition(grants, info->filterquals, sig);
+			cond = column_condition(grants, filterquals, sig);
 			sc->sig = sig;
 			sc->cond = cond;
 			sigcache = lappend(sigcache, sc);

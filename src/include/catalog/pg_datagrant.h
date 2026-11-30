@@ -7,8 +7,8 @@
  * a set of columns of a table, for the rows satisfying a predicate (an
  * "authorized rectangle": rows x columns).  A grant naming several
  * operations is stored as one row per operation, sharing name and predicate.
- * A data filter narrows the rows and columns that data grants authorize,
- * for all operations.  Grants combine with OR, filters with AND.  This models
+ * A data filter narrows the rows and columns that data grants authorize for
+ * SELECT (as in Oracle, a filter only supports SELECT).  Grants combine with OR, filters with AND.  This models
  * Oracle Deep Data Security's Data Grants; see
  * src/backend/rewrite/rewriteDataGrant.c.
  *

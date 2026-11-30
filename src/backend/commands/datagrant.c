@@ -6,8 +6,8 @@
  * A data grant authorizes operations (SELECT, INSERT, UPDATE, DELETE) on
  * (column set) x (rows satisfying a predicate) of a table, for a role.  The
  * operations of one grant share its predicate; each has its own column set.
- * A data filter narrows the rows and the columns that data grants authorize,
- * for every operation.  Enforcement is switched on per table with the
+ * A data filter narrows the rows and the columns that data grants authorize
+ * for SELECT (as in Oracle, filters only support SELECT).  Enforcement is switched on per table with the
  * "data_grants_only" reloption, and is done by the rewriter (see
  * rewrite/rewriteDataGrant.c).
  *
@@ -100,9 +100,9 @@ pg_create_data_grant(PG_FUNCTION_ARGS)
 /*
  * pg_create_data_filter(filter_name, rel, grantee, keep_cols, qual)
  *
- * keep_cols lists the columns that stay readable and writable through the
- * filter (NULL = all columns); qual restricts the rows (NULL = true).
- * A filter applies to every operation.
+ * keep_cols lists the columns that stay readable through the filter
+ * (NULL = all columns); qual restricts the readable rows (NULL = true).
+ * A filter only applies to SELECT.
  */
 Datum
 pg_create_data_filter(PG_FUNCTION_ARGS)

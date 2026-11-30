@@ -290,6 +290,28 @@ ROLLBACK;
 RESET ROLE;
 DROP TABLE dg_r;
 
+-- Filters only apply to SELECT (as in Oracle).  They narrow UPDATE and
+-- DELETE indirectly, since only readable rows can be modified, but neither
+-- the columns they drop nor their row condition restrict what is written.
+CREATE TABLE dg_f (id int, region text, note text, memo text);
+INSERT INTO dg_f VALUES (1, 'east', 'n1', 'm1'), (2, 'west', 'n2', 'm2');
+GRANT SELECT, INSERT, UPDATE ON dg_f TO PUBLIC;
+ALTER TABLE dg_f SET (data_grants_only = on);
+SELECT pg_create_data_grant('g', 'dg_f', 'regress_dg_user', 'SELECT, INSERT, UPDATE');
+SELECT pg_create_data_filter('f', 'dg_f', 'regress_dg_user', '{id,region,note}', $$region = 'east'$$);
+SET ROLE regress_dg_user;
+SELECT * FROM dg_f ORDER BY id;
+BEGIN;
+-- memo is writable though not readable; row 2 is not readable: skipped
+UPDATE dg_f SET memo = 'x' RETURNING *;
+-- moving a row out of the filter, or inserting outside it, is allowed
+UPDATE dg_f SET region = 'west' WHERE id = 1 RETURNING *;
+INSERT INTO dg_f VALUES (3, 'west', 'n3', 'm3') RETURNING *;
+SELECT * FROM dg_f ORDER BY id;
+ROLLBACK;
+RESET ROLE;
+DROP TABLE dg_f;
+
 -- Updates through a security_invoker view are checked like direct ones
 CREATE VIEW dg_wv WITH (security_invoker) AS SELECT * FROM dg_w;
 GRANT SELECT, UPDATE ON dg_wv TO PUBLIC;
