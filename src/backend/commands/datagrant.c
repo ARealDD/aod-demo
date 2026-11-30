@@ -3,11 +3,13 @@
  * datagrant.c
  *	  Management of data grants and data filters (cell-level access control).
  *
- * A data grant authorizes SELECT on (column set) x (rows satisfying a
- * predicate) of a table, for a role.  A data filter narrows the rows and
- * the columns that data grants make visible.  Enforcement is switched on
- * per table with the "data_grants_only" reloption, and is done by the
- * rewriter (see rewrite/rewriteDataGrant.c).
+ * A data grant authorizes operations (SELECT, INSERT, UPDATE, DELETE) on
+ * (column set) x (rows satisfying a predicate) of a table, for a role.  The
+ * operations of one grant share its predicate; each has its own column set.
+ * A data filter narrows the rows and the columns that data grants authorize,
+ * for every operation.  Enforcement is switched on per table with the
+ * "data_grants_only" reloption, and is done by the rewriter (see
+ * rewrite/rewriteDataGrant.c).
  *
  * This is a demo: grants are registered through SQL functions instead of
  * dedicated DDL, and they are not tracked in pg_depend (they are removed
@@ -36,6 +38,7 @@
 #include "parser/parse_node.h"
 #include "parser/parse_relation.h"
 #include "parser/parser.h"
+#include "parser/scansup.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/acl.h"
 #include "utils/array.h"
@@ -46,52 +49,98 @@
 #include "utils/rel.h"
 
 
-static Oid	create_data_grant_common(FunctionCallInfo fcinfo, char kind,
-									 ArrayType *colsarr, text *qualtext,
-									 bool except_cols);
+/* One operation of a privilege list, e.g. "UPDATE (phone, owner)" */
+typedef struct DataGrantPriv
+{
+	char		cmd;			/* ACL_xxx_CHR, or DATAGRANT_CMD_ALL */
+	bool		allcols;		/* no column list: all columns */
+	List	   *cols;			/* column names, if !allcols */
+	bool		except;			/* cols lists excluded columns */
+} DataGrantPriv;
+
+static void insert_data_grant_rows(Oid relid, const char *name, char kind,
+								   const char *grantee, List *privs,
+								   text *qualtext);
+static List *parse_privilege_list(const char *str);
 static Node *parse_data_grant_qual(Relation rel, const char *qualstr);
-static Datum build_column_array(Relation rel, ArrayType *colsarr);
-static Oid	find_data_grant(Relation catrel, Oid relid, const char *name);
+static Datum build_column_array(Relation rel, List *colnames);
+static bool data_grant_exists(Relation catrel, Oid relid, const char *name);
 static void check_data_grant_owner(Relation rel);
 static bool validate_qual_vars_walker(Node *node, Relation rel);
 
 
 /*
- * pg_create_data_grant(grant_name, rel, grantee, cols, qual, except_cols)
+ * pg_create_data_grant(grant_name, rel, grantee, privs, qual)
  *
- * cols NULL means all columns (including columns added later); with
- * except_cols, cols lists the columns NOT covered.  qual NULL means true.
+ * privs is a privilege list in the style of Oracle's CREATE DATA GRANT,
+ * e.g. 'SELECT, UPDATE (phone, owner)' or 'SELECT (ALL COLUMNS EXCEPT ssn)'.
+ * An operation without a column list covers all columns, including columns
+ * added later.  qual NULL means true.
  */
 Datum
 pg_create_data_grant(PG_FUNCTION_ARGS)
 {
-	ArrayType  *cols = PG_ARGISNULL(3) ? NULL : PG_GETARG_ARRAYTYPE_P(3);
-	text	   *qual = PG_ARGISNULL(4) ? NULL : PG_GETARG_TEXT_PP(4);
-	bool		except_cols = PG_ARGISNULL(5) ? false : PG_GETARG_BOOL(5);
+	List	   *privs;
 
-	if (except_cols && cols == NULL)
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) ||
+		PG_ARGISNULL(3))
 		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("except_cols requires a column list")));
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("name, relation, grantee and privileges must not be null")));
 
-	PG_RETURN_OID(create_data_grant_common(fcinfo, DATAGRANT_KIND_GRANT,
-										   cols, qual, except_cols));
+	privs = parse_privilege_list(text_to_cstring(PG_GETARG_TEXT_PP(3)));
+
+	insert_data_grant_rows(PG_GETARG_OID(1), NameStr(*PG_GETARG_NAME(0)),
+						   DATAGRANT_KIND_GRANT,
+						   text_to_cstring(PG_GETARG_TEXT_PP(2)), privs,
+						   PG_ARGISNULL(4) ? NULL : PG_GETARG_TEXT_PP(4));
+	PG_RETURN_VOID();
 }
 
 /*
  * pg_create_data_filter(filter_name, rel, grantee, keep_cols, qual)
  *
- * keep_cols lists the columns that stay visible through the filter
- * (NULL = all columns); qual restricts the visible rows (NULL = true).
+ * keep_cols lists the columns that stay readable and writable through the
+ * filter (NULL = all columns); qual restricts the rows (NULL = true).
+ * A filter applies to every operation.
  */
 Datum
 pg_create_data_filter(PG_FUNCTION_ARGS)
 {
-	ArrayType  *cols = PG_ARGISNULL(3) ? NULL : PG_GETARG_ARRAYTYPE_P(3);
-	text	   *qual = PG_ARGISNULL(4) ? NULL : PG_GETARG_TEXT_PP(4);
+	DataGrantPriv *priv;
 
-	PG_RETURN_OID(create_data_grant_common(fcinfo, DATAGRANT_KIND_FILTER,
-										   cols, qual, false));
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("name, relation and grantee must not be null")));
+
+	priv = palloc0(sizeof(DataGrantPriv));
+	priv->cmd = DATAGRANT_CMD_ALL;
+	priv->allcols = PG_ARGISNULL(3);
+	if (!priv->allcols)
+	{
+		Datum	   *elems;
+		bool	   *elemnulls;
+		int			nelems;
+
+		deconstruct_array_builtin(PG_GETARG_ARRAYTYPE_P(3), TEXTOID,
+								  &elems, &elemnulls, &nelems);
+		for (int i = 0; i < nelems; i++)
+		{
+			if (elemnulls[i])
+				ereport(ERROR,
+						(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+						 errmsg("column name must not be null")));
+			priv->cols = lappend(priv->cols, TextDatumGetCString(elems[i]));
+		}
+	}
+
+	insert_data_grant_rows(PG_GETARG_OID(1), NameStr(*PG_GETARG_NAME(0)),
+						   DATAGRANT_KIND_FILTER,
+						   text_to_cstring(PG_GETARG_TEXT_PP(2)),
+						   list_make1(priv),
+						   PG_ARGISNULL(4) ? NULL : PG_GETARG_TEXT_PP(4));
+	PG_RETURN_VOID();
 }
 
 /*
@@ -104,10 +153,10 @@ pg_drop_data_grant(PG_FUNCTION_ARGS)
 	Oid			relid;
 	Relation	rel;
 	Relation	catrel;
-	Oid			dgoid;
-	ScanKeyData skey;
+	ScanKeyData skey[2];
 	SysScanDesc scan;
 	HeapTuple	tup;
+	bool		found = false;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		ereport(ERROR,
@@ -120,21 +169,24 @@ pg_drop_data_grant(PG_FUNCTION_ARGS)
 	check_data_grant_owner(rel);
 
 	catrel = table_open(DataGrantRelationId, RowExclusiveLock);
-	dgoid = find_data_grant(catrel, relid, NameStr(*name));
-	if (!OidIsValid(dgoid))
+	ScanKeyInit(&skey[0], Anum_pg_datagrant_dgrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	ScanKeyInit(&skey[1], Anum_pg_datagrant_dgname, BTEqualStrategyNumber,
+				F_NAMEEQ, NameGetDatum(name));
+	scan = systable_beginscan(catrel, DataGrantRelidNameIndexId, true,
+							  NULL, 2, skey);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		CatalogTupleDelete(catrel, &tup->t_self);
+		found = true;
+	}
+	systable_endscan(scan);
+
+	if (!found)
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_OBJECT),
 				 errmsg("data grant \"%s\" for table \"%s\" does not exist",
 						NameStr(*name), RelationGetRelationName(rel))));
-
-	ScanKeyInit(&skey, Anum_pg_datagrant_oid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(dgoid));
-	scan = systable_beginscan(catrel, DataGrantOidIndexId, true,
-							  NULL, 1, &skey);
-	tup = systable_getnext(scan);
-	if (HeapTupleIsValid(tup))
-		CatalogTupleDelete(catrel, &tup->t_self);
-	systable_endscan(scan);
 
 	CacheInvalidateRelcache(rel);
 
@@ -145,10 +197,10 @@ pg_drop_data_grant(PG_FUNCTION_ARGS)
 }
 
 /*
- * is_column_authorized(col)
+ * is_column_authorized(col [, op])
  *
  * The rewriter replaces every call whose argument is a column of a table
- * in the query by the column's visibility condition.  Reaching here means
+ * in the query by the cell's authorization condition.  Reaching here means
  * the argument was something else.
  */
 Datum
@@ -160,29 +212,45 @@ is_column_authorized(PG_FUNCTION_ARGS)
 	PG_RETURN_NULL();			/* keep compiler quiet */
 }
 
-
-static Oid
-create_data_grant_common(FunctionCallInfo fcinfo, char kind,
-						 ArrayType *colsarr, text *qualtext, bool except_cols)
+Datum
+is_column_authorized_op(PG_FUNCTION_ARGS)
 {
-	Name		name;
-	Oid			relid;
-	char	   *grantee;
+	return is_column_authorized(fcinfo);
+}
+
+/*
+ * pg_datagrant_unreadable(colname, dummy)
+ *
+ * Planted by the rewriter in the SET expressions of an UPDATE, in place of
+ * a cell the user cannot read: computing a new value from a masked cell
+ * would overwrite data with a NULL that only stands for "not readable".
+ */
+Datum
+pg_datagrant_unreadable(PG_FUNCTION_ARGS)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+			 errmsg("new value depends on a cell of column %s that is not readable under data grants",
+					PG_ARGISNULL(0) ? "?" :
+					text_to_cstring(PG_GETARG_TEXT_PP(0))),
+			 errhint("Add \"is_column_authorized(column)\" to the WHERE clause to skip such rows.")));
+	PG_RETURN_NULL();			/* keep compiler quiet */
+}
+
+
+/*
+ * Store a grant (one row per operation) or a filter.
+ */
+static void
+insert_data_grant_rows(Oid relid, const char *name, char kind,
+					   const char *grantee, List *privs, text *qualtext)
+{
 	Oid			roleid;
 	Relation	rel;
 	Relation	catrel;
-	Oid			dgoid;
-	Datum		values[Natts_pg_datagrant];
-	bool		nulls[Natts_pg_datagrant];
-	HeapTuple	tup;
-
-	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
-		ereport(ERROR,
-				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-				 errmsg("name, relation and grantee must not be null")));
-	name = PG_GETARG_NAME(0);
-	relid = PG_GETARG_OID(1);
-	grantee = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	Node	   *qual = NULL;
+	NameData	namedata;
+	ListCell   *lc;
 
 	rel = table_open(relid, AccessExclusiveLock);
 
@@ -199,52 +267,235 @@ create_data_grant_common(FunctionCallInfo fcinfo, char kind,
 	else
 		roleid = get_role_oid(grantee, false);
 
+	if (qualtext != NULL)
+		qual = parse_data_grant_qual(rel, text_to_cstring(qualtext));
+
 	catrel = table_open(DataGrantRelationId, RowExclusiveLock);
 
-	if (OidIsValid(find_data_grant(catrel, relid, NameStr(*name))))
+	if (data_grant_exists(catrel, relid, name))
 		ereport(ERROR,
 				(errcode(ERRCODE_DUPLICATE_OBJECT),
 				 errmsg("data grant \"%s\" for table \"%s\" already exists",
-						NameStr(*name), RelationGetRelationName(rel))));
+						name, RelationGetRelationName(rel))));
 
-	memset(nulls, false, sizeof(nulls));
+	namestrcpy(&namedata, name);
 
-	dgoid = GetNewOidWithIndex(catrel, DataGrantOidIndexId,
-							   Anum_pg_datagrant_oid);
-	values[Anum_pg_datagrant_oid - 1] = ObjectIdGetDatum(dgoid);
-	values[Anum_pg_datagrant_dgname - 1] = NameGetDatum(name);
-	values[Anum_pg_datagrant_dgrelid - 1] = ObjectIdGetDatum(relid);
-	values[Anum_pg_datagrant_dgkind - 1] = CharGetDatum(kind);
-	values[Anum_pg_datagrant_dgrole - 1] = ObjectIdGetDatum(roleid);
-	values[Anum_pg_datagrant_dgexcept - 1] = BoolGetDatum(except_cols);
-
-	if (colsarr != NULL)
-		values[Anum_pg_datagrant_dgcols - 1] = build_column_array(rel, colsarr);
-	else
-		nulls[Anum_pg_datagrant_dgcols - 1] = true;
-
-	if (qualtext != NULL)
+	foreach(lc, privs)
 	{
-		Node	   *qual = parse_data_grant_qual(rel,
-												 text_to_cstring(qualtext));
+		DataGrantPriv *priv = (DataGrantPriv *) lfirst(lc);
+		Datum		values[Natts_pg_datagrant];
+		bool		nulls[Natts_pg_datagrant];
+		HeapTuple	tup;
 
-		values[Anum_pg_datagrant_dgqual - 1] =
-			CStringGetTextDatum(nodeToString(qual));
+		memset(nulls, false, sizeof(nulls));
+		values[Anum_pg_datagrant_oid - 1] =
+			ObjectIdGetDatum(GetNewOidWithIndex(catrel, DataGrantOidIndexId,
+												Anum_pg_datagrant_oid));
+		values[Anum_pg_datagrant_dgname - 1] = NameGetDatum(&namedata);
+		values[Anum_pg_datagrant_dgrelid - 1] = ObjectIdGetDatum(relid);
+		values[Anum_pg_datagrant_dgkind - 1] = CharGetDatum(kind);
+		values[Anum_pg_datagrant_dgcmd - 1] = CharGetDatum(priv->cmd);
+		values[Anum_pg_datagrant_dgrole - 1] = ObjectIdGetDatum(roleid);
+		values[Anum_pg_datagrant_dgexcept - 1] = BoolGetDatum(priv->except);
+
+		if (priv->allcols)
+			nulls[Anum_pg_datagrant_dgcols - 1] = true;
+		else
+			values[Anum_pg_datagrant_dgcols - 1] =
+				build_column_array(rel, priv->cols);
+
+		if (qual != NULL)
+			values[Anum_pg_datagrant_dgqual - 1] =
+				CStringGetTextDatum(nodeToString(qual));
+		else
+			nulls[Anum_pg_datagrant_dgqual - 1] = true;
+
+		tup = heap_form_tuple(RelationGetDescr(catrel), values, nulls);
+		CatalogTupleInsert(catrel, tup);
+		heap_freetuple(tup);
 	}
-	else
-		nulls[Anum_pg_datagrant_dgqual - 1] = true;
-
-	tup = heap_form_tuple(RelationGetDescr(catrel), values, nulls);
-	CatalogTupleInsert(catrel, tup);
-	heap_freetuple(tup);
 
 	/* Invalidate plans and rewritten queries that depend on the table */
 	CacheInvalidateRelcache(rel);
 
 	table_close(catrel, RowExclusiveLock);
 	table_close(rel, NoLock);
+}
 
-	return dgoid;
+/*
+ * Tokenizer for privilege lists: identifiers (double quotes allowed),
+ * '(', ')' and ','.  Returns NULL at end of string.
+ */
+static char *
+next_priv_token(const char **pp, bool *quoted)
+{
+	const char *p = *pp;
+	const char *start;
+
+	while (scanner_isspace(*p))
+		p++;
+	*quoted = false;
+	if (*p == '\0')
+	{
+		*pp = p;
+		return NULL;
+	}
+	if (*p == '(' || *p == ')' || *p == ',')
+	{
+		*pp = p + 1;
+		return pnstrdup(p, 1);
+	}
+
+	if (*p == '"')
+	{
+		StringInfoData buf;
+
+		initStringInfo(&buf);
+		*quoted = true;
+		p++;
+		for (;;)
+		{
+			if (*p == '\0')
+				ereport(ERROR,
+						(errcode(ERRCODE_SYNTAX_ERROR),
+						 errmsg("unterminated quoted identifier in privilege list")));
+			if (*p == '"')
+			{
+				if (p[1] != '"')
+					break;
+				p++;
+			}
+			appendStringInfoChar(&buf, *p++);
+		}
+		*pp = p + 1;
+		return buf.data;
+	}
+
+	start = p;
+	while (*p && !scanner_isspace(*p) && *p != '(' && *p != ')' &&
+		   *p != ',' && *p != '"')
+		p++;
+	*pp = p;
+	return downcase_identifier(start, p - start, false, false);
+}
+
+static bool
+is_keyword(const char *tok, bool quoted, const char *kw)
+{
+	return tok != NULL && !quoted && strcmp(tok, kw) == 0;
+}
+
+/*
+ * Parse a privilege list:
+ *
+ *	 privs	 := priv [ ',' priv ... ]
+ *	 priv	 := { SELECT | INSERT | UPDATE | DELETE } [ '(' collist ')' ]
+ *	 collist := [ ALL COLUMNS EXCEPT ] column [ ',' column ... ]
+ */
+static List *
+parse_privilege_list(const char *str)
+{
+	List	   *result = NIL;
+	const char *p = str;
+	char	   *tok;
+	bool		quoted;
+	bool		seen[256] = {false};
+
+	for (;;)
+	{
+		DataGrantPriv *priv = palloc0(sizeof(DataGrantPriv));
+
+		tok = next_priv_token(&p, &quoted);
+		if (is_keyword(tok, quoted, "select"))
+			priv->cmd = ACL_SELECT_CHR;
+		else if (is_keyword(tok, quoted, "insert"))
+			priv->cmd = ACL_INSERT_CHR;
+		else if (is_keyword(tok, quoted, "update"))
+			priv->cmd = ACL_UPDATE_CHR;
+		else if (is_keyword(tok, quoted, "delete"))
+			priv->cmd = ACL_DELETE_CHR;
+		else
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR),
+					 errmsg("invalid privilege list \"%s\"", str),
+					 errdetail("Expected SELECT, INSERT, UPDATE or DELETE.")));
+
+		if (seen[(unsigned char) priv->cmd])
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR),
+					 errmsg("privilege \"%s\" listed more than once", tok)));
+		seen[(unsigned char) priv->cmd] = true;
+		priv->allcols = true;
+
+		tok = next_priv_token(&p, &quoted);
+		if (tok != NULL && !quoted && strcmp(tok, "(") == 0)
+		{
+			if (priv->cmd == ACL_DELETE_CHR)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("DELETE cannot have a column list"),
+						 errdetail("Deleting is a row-level operation.")));
+			priv->allcols = false;
+
+			tok = next_priv_token(&p, &quoted);
+			if (is_keyword(tok, quoted, "all"))
+			{
+				tok = next_priv_token(&p, &quoted);
+				if (!is_keyword(tok, quoted, "columns"))
+					ereport(ERROR,
+							(errcode(ERRCODE_SYNTAX_ERROR),
+							 errmsg("invalid privilege list \"%s\"", str),
+							 errdetail("Expected ALL COLUMNS EXCEPT.")));
+				tok = next_priv_token(&p, &quoted);
+				if (!is_keyword(tok, quoted, "except"))
+					ereport(ERROR,
+							(errcode(ERRCODE_SYNTAX_ERROR),
+							 errmsg("invalid privilege list \"%s\"", str),
+							 errdetail("Expected ALL COLUMNS EXCEPT.")));
+				priv->except = true;
+				tok = next_priv_token(&p, &quoted);
+			}
+
+			for (;;)
+			{
+				if (tok == NULL ||
+					(!quoted && (strcmp(tok, "(") == 0 ||
+								 strcmp(tok, ")") == 0 ||
+								 strcmp(tok, ",") == 0)))
+					ereport(ERROR,
+							(errcode(ERRCODE_SYNTAX_ERROR),
+							 errmsg("invalid privilege list \"%s\"", str),
+							 errdetail("Expected a column name.")));
+				priv->cols = lappend(priv->cols, tok);
+
+				tok = next_priv_token(&p, &quoted);
+				if (tok != NULL && !quoted && strcmp(tok, ",") == 0)
+				{
+					tok = next_priv_token(&p, &quoted);
+					continue;
+				}
+				if (tok != NULL && !quoted && strcmp(tok, ")") == 0)
+					break;
+				ereport(ERROR,
+						(errcode(ERRCODE_SYNTAX_ERROR),
+						 errmsg("invalid privilege list \"%s\"", str),
+						 errdetail("Expected \",\" or \")\".")));
+			}
+			tok = next_priv_token(&p, &quoted);
+		}
+
+		result = lappend(result, priv);
+
+		if (tok == NULL)
+			break;
+		if (quoted || strcmp(tok, ",") != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR),
+					 errmsg("invalid privilege list \"%s\"", str),
+					 errdetail("Expected \",\" between privileges.")));
+	}
+
+	return result;
 }
 
 /*
@@ -316,30 +567,22 @@ parse_data_grant_qual(Relation rel, const char *qualstr)
 }
 
 /*
- * Convert a text[] of column names into a sorted int2[] of attnums.
+ * Convert a list of column names into a sorted int2[] of attnums.
  */
 static Datum
-build_column_array(Relation rel, ArrayType *colsarr)
+build_column_array(Relation rel, List *colnames)
 {
-	Datum	   *elems;
-	bool	   *elemnulls;
-	int			nelems;
 	Bitmapset  *cols = NULL;
 	Datum	   *attnums;
 	int			n = 0;
 	int			x;
+	ListCell   *lc;
 
-	deconstruct_array_builtin(colsarr, TEXTOID, &elems, &elemnulls, &nelems);
-	for (int i = 0; i < nelems; i++)
+	foreach(lc, colnames)
 	{
-		char	   *colname;
+		char	   *colname = (char *) lfirst(lc);
 		AttrNumber	attnum;
 
-		if (elemnulls[i])
-			ereport(ERROR,
-					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-					 errmsg("column name must not be null")));
-		colname = TextDatumGetCString(elems[i]);
 		attnum = get_attnum(RelationGetRelid(rel), colname);
 		if (attnum == InvalidAttrNumber)
 			ereport(ERROR,
@@ -362,13 +605,12 @@ build_column_array(Relation rel, ArrayType *colsarr)
 	return PointerGetDatum(construct_array_builtin(attnums, n, INT2OID));
 }
 
-static Oid
-find_data_grant(Relation catrel, Oid relid, const char *name)
+static bool
+data_grant_exists(Relation catrel, Oid relid, const char *name)
 {
 	ScanKeyData skey[2];
 	SysScanDesc scan;
-	HeapTuple	tup;
-	Oid			result = InvalidOid;
+	bool		result;
 
 	ScanKeyInit(&skey[0], Anum_pg_datagrant_dgrelid, BTEqualStrategyNumber,
 				F_OIDEQ, ObjectIdGetDatum(relid));
@@ -376,9 +618,7 @@ find_data_grant(Relation catrel, Oid relid, const char *name)
 				F_NAMEEQ, CStringGetDatum(name));
 	scan = systable_beginscan(catrel, DataGrantRelidNameIndexId, true,
 							  NULL, 2, skey);
-	tup = systable_getnext(scan);
-	if (HeapTupleIsValid(tup))
-		result = ((Form_pg_datagrant) GETSTRUCT(tup))->oid;
+	result = HeapTupleIsValid(systable_getnext(scan));
 	systable_endscan(scan);
 
 	return result;
@@ -418,7 +658,7 @@ RemoveDataGrantsForRelation(Oid relid)
 
 /*
  * DataGrantsEnforced
- *		Do data grants restrict what "user_id" sees in "rel"?
+ *		Do data grants restrict what "user_id" can do with "rel"?
  *
  * True when the table has data_grants_only set and the user is neither a
  * superuser nor the table owner (the same exemptions as row-level security
@@ -439,7 +679,7 @@ DataGrantsEnforced(Relation rel, Oid user_id)
 /*
  * GetDataGrantsForUser
  *		Return the data grants and filters of "rel" that apply to "user_id",
- *		as a list of DataGrantEntry.
+ *		as a list of DataGrantEntry (one per operation of a grant).
  *
  * Column sets are resolved against the current table definition (dropped
  * columns excluded); predicates have their Vars numbered 1 (the caller
@@ -481,6 +721,7 @@ GetDataGrantsForUser(Relation rel, Oid user_id)
 		entry = palloc0(sizeof(DataGrantEntry));
 		entry->name = pstrdup(NameStr(form->dgname));
 		entry->kind = form->dgkind;
+		entry->cmd = form->dgcmd;
 
 		datum = heap_getattr(tup, Anum_pg_datagrant_dgcols,
 							 RelationGetDescr(catrel), &isnull);

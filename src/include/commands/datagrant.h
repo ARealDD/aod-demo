@@ -19,6 +19,7 @@ typedef struct DataGrantEntry
 {
 	char	   *name;
 	char		kind;			/* DATAGRANT_KIND_GRANT or _FILTER */
+	char		cmd;			/* ACL_xxx_CHR, or DATAGRANT_CMD_ALL */
 	Bitmapset  *cols;			/* covered (grant) / kept (filter) attnums */
 	Expr	   *qual;			/* row predicate, Vars numbered 1; NULL = true */
 } DataGrantEntry;

@@ -24,13 +24,13 @@ CREATE FUNCTION dg_leak(text) RETURNS bool LANGUAGE plpgsql COST 0.0000001
   AS $$ BEGIN RAISE NOTICE 'saw %', $1; RETURN true; END $$;
 
 -- Two rectangles: G1 = {id,a,b} x (x > 0), G2 = {id,a,c} x (y > 0)
-SELECT pg_create_data_grant('g1', 'dg_t', 'regress_dg_user', '{id,a,b}', 'x > 0') > 0 AS ok;
-SELECT pg_create_data_grant('g2', 'dg_t', 'regress_dg_user', '{id,a,c}', 'y > 0') > 0 AS ok;
--- A manager role sees everything
-SELECT pg_create_data_grant('g_mgr', 'dg_t', 'regress_dg_mgr') > 0 AS ok;
+SELECT pg_create_data_grant('g1', 'dg_t', 'regress_dg_user', 'SELECT (id, a, b)', 'x > 0');
+SELECT pg_create_data_grant('g2', 'dg_t', 'regress_dg_user', 'SELECT (id, a, c)', 'y > 0');
+-- A manager role sees everything (the default privilege list is SELECT)
+SELECT pg_create_data_grant('g_mgr', 'dg_t', 'regress_dg_mgr');
 
-SELECT dgname, dgkind, dgrole::regrole, dgexcept, dgcols
-  FROM pg_datagrant WHERE dgrelid = 'dg_t'::regclass ORDER BY dgname;
+SELECT dgname, dgkind, dgcmd, dgrole::regrole, dgexcept, dgcols
+  FROM pg_datagrant WHERE dgrelid = 'dg_t'::regclass ORDER BY dgname, dgcmd;
 
 -- Not enforced until data_grants_only is set
 SET ROLE regress_dg_user;
@@ -109,7 +109,7 @@ SELECT count(*) FROM dg_t;
 RESET ROLE;
 
 -- Filters narrow rows and keep only the listed columns
-SELECT pg_create_data_filter('f1', 'dg_t', 'regress_dg_user', '{id,a,c}', 'id <> 3') > 0 AS ok;
+SELECT pg_create_data_filter('f1', 'dg_t', 'regress_dg_user', '{id,a,c}', 'id <> 3');
 SET ROLE regress_dg_user;
 SELECT * FROM dg_t ORDER BY id;
 RESET ROLE;
@@ -127,7 +127,7 @@ EXECUTE q;
 RESET ROLE;
 EXECUTE q;
 DEALLOCATE q;
-SELECT pg_create_data_grant('g2', 'dg_t', 'regress_dg_user', '{id,a,c}', 'y > 0') > 0 AS ok;
+SELECT pg_create_data_grant('g2', 'dg_t', 'regress_dg_user', 'SELECT (id, a, c)', 'y > 0');
 
 -- Implication: G3 = {id,v} x (k > 0), G4 = {id,w} x (k > 10).
 -- v needs no masking because k > 10 implies k > 0; w does.
@@ -135,10 +135,10 @@ CREATE TABLE dg_s (id int, k int, v text, w text);
 INSERT INTO dg_s VALUES (1, 5, 'v1', 'w1'), (2, 20, 'v2', 'w2'), (3, -1, 'v3', 'w3');
 GRANT SELECT ON dg_s TO PUBLIC;
 ALTER TABLE dg_s SET (data_grants_only = on);
-SELECT pg_create_data_grant('g3', 'dg_s', 'regress_dg_user', '{id,v}', 'k > 0') > 0 AS ok;
-SELECT pg_create_data_grant('g4', 'dg_s', 'regress_dg_user', '{id,w}', 'k > 10') > 0 AS ok;
+SELECT pg_create_data_grant('g3', 'dg_s', 'regress_dg_user', 'SELECT (id, v)', 'k > 0');
+SELECT pg_create_data_grant('g4', 'dg_s', 'regress_dg_user', 'SELECT (id, w)', 'k > 10');
 -- "All columns except k"
-SELECT pg_create_data_grant('g5', 'dg_s', 'regress_dg_mgr', '{k}', NULL, true) > 0 AS ok;
+SELECT pg_create_data_grant('g5', 'dg_s', 'regress_dg_mgr', 'SELECT (ALL COLUMNS EXCEPT k)');
 SET ROLE regress_dg_user;
 EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM dg_s;
 SELECT * FROM dg_s ORDER BY id;
@@ -146,14 +146,14 @@ SET ROLE regress_dg_boss;
 SELECT * FROM dg_s ORDER BY id;
 RESET ROLE;
 
--- Data modification on protected tables is not supported (yet) ...
+-- Data modification without any grant for the operation is an error
 SET ROLE regress_dg_user;
 UPDATE dg_t SET a = 'z';
 DELETE FROM dg_t;
 INSERT INTO dg_t VALUES (9, 1, 1, 'a9', 'b9', 'c9');
 COPY dg_t FROM stdin;
 \.
--- ... but reading them as a source is, with masked values
+-- Reading protected tables as a source writes masked values
 INSERT INTO dg_u SELECT b FROM dg_t WHERE id IN (1, 2);
 SELECT * FROM dg_u ORDER BY b NULLS FIRST;
 CREATE TEMP TABLE dg_copy AS SELECT * FROM dg_t;
@@ -163,21 +163,128 @@ COPY dg_t (id, c) TO stdout;
 RESET ROLE;
 
 -- Registration checks
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, 'x > (SELECT 0)');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, 'x > random()');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, 'count(*) > 0');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, 'x > 0; DROP TABLE dg_t');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, 'x > 0 FROM dg_u');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, 'nope > 0');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', '{nope}');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', '{ctid}');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT', 'x > (SELECT 0)');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT', 'x > random()');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT', 'count(*) > 0');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT', 'x > 0; DROP TABLE dg_t');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT', 'x > 0 FROM dg_u');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT', 'nope > 0');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT (nope)');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT (ctid)');
 SELECT pg_create_data_grant('bad', 'dg_v_owner', 'public');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL, NULL, true);
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL);
+-- privilege lists
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT, select');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'DELETE (a)');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'TRUNCATE');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT (a');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT (a,)');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT (ALL COLUMNS a)');
+SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT UPDATE');
 SELECT pg_create_data_grant('g1', 'dg_t', 'public');
 SELECT pg_drop_data_grant('nope', 'dg_t');
 SET ROLE regress_dg_user;
 SELECT pg_create_data_grant('bad', 'dg_t', 'public');
 RESET ROLE;
+
+--
+-- Write path
+--
+-- Row-level example: G = SELECT (id, owner, phone) + UPDATE (phone, owner)
+-- on the rows where owner = current user.
+CREATE TABLE dg_emp (id int, owner name, phone text, salary int);
+INSERT INTO dg_emp VALUES (1, 'regress_dg_user', 'p1', 100),
+                          (2, 'regress_dg_boss', 'p2', 200);
+GRANT SELECT, INSERT, UPDATE, DELETE ON dg_emp TO PUBLIC;
+ALTER TABLE dg_emp SET (data_grants_only = on);
+SELECT pg_create_data_grant('own', 'dg_emp', 'public',
+  'SELECT (id, owner, phone), UPDATE (phone, owner)', 'owner = current_user');
+SELECT dgname, dgcmd, dgcols FROM pg_datagrant
+  WHERE dgrelid = 'dg_emp'::regclass ORDER BY dgcmd;
+SET ROLE regress_dg_user;
+SELECT * FROM dg_emp ORDER BY id;
+-- only the visible, writable row is updated; the other row is skipped
+UPDATE dg_emp SET phone = 'x';
+-- salary is not writable: the row is skipped (no error)
+UPDATE dg_emp SET phone = 'y', salary = 0;
+-- the new row must stay within the grant: transferring it is an error
+UPDATE dg_emp SET owner = 'regress_dg_boss';
+-- no DELETE or INSERT grant at all: error
+DELETE FROM dg_emp;
+INSERT INTO dg_emp VALUES (3, 'regress_dg_user', 'p3', 300);
+RESET ROLE;
+SELECT * FROM dg_emp ORDER BY id;
+
+-- Cell-level example:
+--   g1 = SELECT, UPDATE (id, c1, c2)                         WHERE c1 > 10
+--   g2 = SELECT, UPDATE (id, c2), INSERT (id, k, c2), DELETE  WHERE k = 1
+-- Row 1 matches g1, row 2 matches g2 (c1 masked), row 3 matches none.
+CREATE TABLE dg_w (id int, k int, c1 int, c2 int);
+INSERT INTO dg_w VALUES (1, 0, 20, 5), (2, 1, 5, 5), (3, 0, 5, 5);
+GRANT SELECT, INSERT, UPDATE, DELETE ON dg_w TO PUBLIC;
+ALTER TABLE dg_w SET (data_grants_only = on);
+SELECT pg_create_data_grant('g1', 'dg_w', 'regress_dg_user',
+  'SELECT (id, c1, c2), UPDATE (id, c1, c2)', 'c1 > 10');
+SELECT pg_create_data_grant('g2', 'dg_w', 'regress_dg_user',
+  'SELECT (id, c2), UPDATE (id, c2), INSERT (id, k, c2), DELETE', 'k = 1');
+SET ROLE regress_dg_user;
+SELECT * FROM dg_w ORDER BY id;
+-- WHERE sees masked values, like SELECT: row 2 is not selected
+BEGIN;
+UPDATE dg_w SET c2 = 0 WHERE c1 > 0 RETURNING *;
+ROLLBACK;
+-- a SET expression reading a masked cell is an error ...
+UPDATE dg_w SET c2 = c1 WHERE id IN (1, 2);
+UPDATE dg_w SET c2 = coalesce(c1, 0) WHERE id = 2;
+-- ... unless such rows are excluded explicitly
+BEGIN;
+UPDATE dg_w SET c2 = c1 WHERE id IN (1, 2) AND is_column_authorized(c1)
+  RETURNING id, c2;
+ROLLBACK;
+-- reading a readable cell is fine
+BEGIN;
+UPDATE dg_w SET c2 = c2 + 1 WHERE id = 2 RETURNING *;
+ROLLBACK;
+-- a column that is not readable at all cannot be read in WHERE or SET
+UPDATE dg_w SET c2 = 0 WHERE k = 1;
+UPDATE dg_w SET c2 = k WHERE id = 2;
+-- post-check: the updated cells must stay within the grants
+UPDATE dg_w SET c1 = 5 WHERE id = 1;
+EXPLAIN (VERBOSE, COSTS OFF) UPDATE dg_w SET c2 = c1 + c2 WHERE c1 > 0;
+-- what each cell allows
+SELECT id, is_column_authorized(c1, 'UPDATE') AS upd_c1,
+       is_column_authorized(c2, 'UPDATE') AS upd_c2,
+       is_column_authorized(k, 'INSERT') AS ins_k
+  FROM dg_w ORDER BY id;
+SELECT is_column_authorized(c1, 'DELETE') FROM dg_w;
+-- DELETE: rows that are visible and satisfy a DELETE grant
+BEGIN;
+DELETE FROM dg_w RETURNING *;
+ROLLBACK;
+-- INSERT: the new row and its written columns must satisfy an INSERT grant;
+-- RETURNING masks like SELECT
+BEGIN;
+INSERT INTO dg_w (id, k, c2) VALUES (9, 1, 9) RETURNING *;
+ROLLBACK;
+INSERT INTO dg_w (id, k, c2) VALUES (9, 0, 9);
+INSERT INTO dg_w (id, k, c1) VALUES (9, 1, 9);
+-- unsupported statements
+INSERT INTO dg_w (id, k, c2) VALUES (9, 1, 9) ON CONFLICT DO NOTHING;
+MERGE INTO dg_w USING (VALUES (1)) v(x) ON dg_w.id = v.x
+  WHEN MATCHED THEN UPDATE SET c2 = 0;
+RESET ROLE;
+SELECT * FROM dg_w ORDER BY id;
+
+-- Updates through a security_invoker view are checked like direct ones
+CREATE VIEW dg_wv WITH (security_invoker) AS SELECT * FROM dg_w;
+GRANT SELECT, UPDATE ON dg_wv TO PUBLIC;
+SET ROLE regress_dg_user;
+BEGIN;
+UPDATE dg_wv SET c2 = 0 RETURNING *;
+ROLLBACK;
+UPDATE dg_wv SET c2 = c1;
+RESET ROLE;
+DROP VIEW dg_wv;
 
 -- Grants are not tracked in pg_depend: a predicate on a dropped column
 -- fails when used
@@ -189,7 +296,7 @@ RESET ROLE;
 -- Grants go away with their table
 DROP TABLE dg_copy;
 DROP VIEW dg_v_owner, dg_v_invoker;
-DROP TABLE dg_t, dg_s, dg_u;
+DROP TABLE dg_t, dg_s, dg_u, dg_emp, dg_w;
 SELECT count(*) FROM pg_datagrant;
 
 DROP FUNCTION dg_leak(text);

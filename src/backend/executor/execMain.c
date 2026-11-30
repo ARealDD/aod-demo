@@ -2328,7 +2328,15 @@ ExecWithCheckOptions(WCOKind kind, ResultRelInfo *resultRelInfo,
 					break;
 				case WCO_RLS_INSERT_CHECK:
 				case WCO_RLS_UPDATE_CHECK:
-					if (wco->polname != NULL)
+					if (wco->datagrant)
+						ereport(ERROR,
+								(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+								 errmsg("new row violates data grants for table \"%s\"",
+										wco->relname),
+								 errdetail("The new values are outside the cells the data grants allow to %s.",
+										   wco->kind == WCO_RLS_INSERT_CHECK ?
+										   "insert" : "update")));
+					else if (wco->polname != NULL)
 						ereport(ERROR,
 								(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 								 errmsg("new row violates row-level security policy \"%s\" for table \"%s\"",

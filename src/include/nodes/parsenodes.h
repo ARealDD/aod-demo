@@ -1401,6 +1401,7 @@ typedef struct WithCheckOption
 	char	   *polname;		/* name of RLS policy being checked */
 	Node	   *qual;			/* constraint qual to check */
 	bool		cascaded;		/* true for a cascaded WCO on a view */
+	bool		datagrant;		/* RLS-kind WCO enforcing data grants */
 } WithCheckOption;
 
 /*
