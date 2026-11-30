@@ -72,6 +72,9 @@
 #include "utils/rel.h"
 
 
+/* GUC */
+bool		datagrant_unmask_quals = true;
+
 typedef enum DataGrantOp
 {
 	DGOP_SELECT,
@@ -157,6 +160,7 @@ static Node *column_authorized_expr(datagrant_mutator_context *ctx,
 									DataGrantRteInfo *info, Var *var,
 									DataGrantOp op);
 static Node *datagrant_mutator(Node *node, datagrant_mutator_context *ctx);
+static Node *mutate_qual(Node *node, datagrant_mutator_context *ctx);
 static Node *mutate_clause(Node *node, datagrant_mutator_context *ctx,
 						   DataGrantMode mode);
 static bool contains_is_column_authorized(Node *node, void *context);
@@ -951,6 +955,163 @@ parse_op_arg(Node *arg)
 	return DGOP_SELECT;			/* keep compiler quiet */
 }
 
+/*
+ * If "arg" is a Var (possibly under a no-op RelabelType) of a column that
+ * is partially readable at this level, return the Var; else NULL.
+ */
+static Var *
+partially_masked_var(datagrant_mutator_context *ctx, Node *arg)
+{
+	Var		   *var;
+	DataGrantRteInfo *info;
+	DataGrantOpInfo *sel;
+
+	while (arg && IsA(arg, RelabelType))
+		arg = (Node *) ((RelabelType *) arg)->arg;
+	if (arg == NULL || !IsA(arg, Var))
+		return NULL;
+	var = (Var *) arg;
+	if (var->varattno <= 0 || var->varreturningtype != VAR_RETURNING_DEFAULT)
+		return NULL;
+	info = lookup_info(ctx, var);
+	if (info == NULL || !info->enforced || var->varattno > info->natts)
+		return NULL;
+	sel = get_op(info, DGOP_SELECT);
+	if (sel->colnull[var->varattno] || sel->colcond[var->varattno] == NULL)
+		return NULL;
+	return var;
+}
+
+/*
+ * Rewrite p(..., m(c), ...) as "V_c AND p(..., c, ...)" for a strict,
+ * leakproof operator p whose argument is directly a partially readable
+ * column c (OPT-2).  Only valid where a NULL result means the same as
+ * false (see mutate_qual).  Returns NULL if not applicable.
+ *
+ * Only p itself sees the raw value; its other arguments are masked as
+ * usual (OPT-3).
+ */
+static Node *
+unmask_operator(Node *node, Oid funcid, List *args,
+				datagrant_mutator_context *ctx)
+{
+	List	   *conds = NIL;
+	List	   *newargs = NIL;
+	bool		any = false;
+	Node	   *newnode;
+
+	if (!func_strict(funcid) || !get_func_leakproof(funcid))
+		return NULL;
+
+	foreach_ptr(Node, arg, args)
+	{
+		if (partially_masked_var(ctx, arg) != NULL)
+			any = true;
+	}
+	if (!any)
+		return NULL;
+
+	foreach_ptr(Node, arg, args)
+	{
+		Var		   *var = partially_masked_var(ctx, arg);
+
+		if (var != NULL)
+		{
+			DataGrantRteInfo *info = lookup_info(ctx, var);
+			Var		   *var0 = copyObject(var);
+			Node	   *cond;
+
+			var0->varlevelsup = 0;
+			cond = (Node *) prepare_cond(get_op(info, DGOP_SELECT)->colcond[var->varattno],
+										 var0);
+			if (var->varlevelsup > 0)
+				IncrementVarSublevelsUp(cond, var->varlevelsup, 0);
+			conds = list_append_unique(conds, cond);
+			newargs = lappend(newargs, copyObject(arg));
+		}
+		else
+			newargs = lappend(newargs, datagrant_mutator(arg, ctx));
+	}
+
+	if (IsA(node, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) copyObject(node);
+
+		op->args = newargs;
+		newnode = (Node *) op;
+	}
+	else
+	{
+		ScalarArrayOpExpr *op = (ScalarArrayOpExpr *) copyObject(node);
+
+		op->args = newargs;
+		newnode = (Node *) op;
+	}
+
+	return (Node *) make_andclause(lappend(conds, newnode));
+}
+
+/*
+ * Mutate a qual where only "is it true" matters (WHERE, JOIN ON), applying
+ * OPT-2 when enabled.  AND and OR preserve that property for their
+ * arguments; anything else (NOT, IS NULL, CASE, function arguments ...)
+ * goes through the ordinary masking.
+ */
+static Node *
+mutate_qual(Node *node, datagrant_mutator_context *ctx)
+{
+	if (node == NULL)
+		return NULL;
+	if (!datagrant_unmask_quals ||
+		(ctx->mode != DGM_READ && ctx->mode != DGM_WHERE_WRITE))
+		return datagrant_mutator(node, ctx);
+
+	if (IsA(node, List))
+	{
+		List	   *result = NIL;
+
+		foreach_ptr(Node, item, (List *) node)
+			result = lappend(result, mutate_qual(item, ctx));
+		return (Node *) result;
+	}
+
+	if (IsA(node, BoolExpr) &&
+		(((BoolExpr *) node)->boolop == AND_EXPR ||
+		 ((BoolExpr *) node)->boolop == OR_EXPR))
+	{
+		BoolExpr   *b = (BoolExpr *) node;
+		List	   *args = NIL;
+
+		foreach_ptr(Node, arg, b->args)
+			args = lappend(args, mutate_qual(arg, ctx));
+		return (Node *) makeBoolExpr(b->boolop, args, b->location);
+	}
+
+	if (IsA(node, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) node;
+		Node	   *result;
+
+		set_opfuncid(op);
+		result = unmask_operator(node, op->opfuncid, op->args, ctx);
+		if (result)
+			return result;
+	}
+	else if (IsA(node, ScalarArrayOpExpr) && ((ScalarArrayOpExpr *) node)->useOr)
+	{
+		/* "c = ANY (array)": false for an empty array, NULL-safe enough */
+		ScalarArrayOpExpr *op = (ScalarArrayOpExpr *) node;
+		Node	   *result;
+
+		set_sa_opfuncid(op);
+		result = unmask_operator(node, op->opfuncid, op->args, ctx);
+		if (result)
+			return result;
+	}
+
+	return datagrant_mutator(node, ctx);
+}
+
 static Node *
 datagrant_mutator(Node *node, datagrant_mutator_context *ctx)
 {
@@ -1014,6 +1175,28 @@ datagrant_mutator(Node *node, datagrant_mutator_context *ctx)
 			}
 		}
 		/* else leave it for an outer query level (or a run-time error) */
+	}
+
+	/* WHERE and JOIN ON quals: only "is it true" matters there */
+	if (IsA(node, FromExpr))
+	{
+		FromExpr   *f = (FromExpr *) node;
+		FromExpr   *newf = makeNode(FromExpr);
+
+		newf->fromlist = (List *) datagrant_mutator((Node *) f->fromlist, ctx);
+		newf->quals = mutate_qual(f->quals, ctx);
+		return (Node *) newf;
+	}
+	if (IsA(node, JoinExpr))
+	{
+		JoinExpr   *j = (JoinExpr *) node;
+		JoinExpr   *newj = makeNode(JoinExpr);
+
+		memcpy(newj, j, sizeof(JoinExpr));
+		newj->larg = datagrant_mutator(j->larg, ctx);
+		newj->rarg = datagrant_mutator(j->rarg, ctx);
+		newj->quals = mutate_qual(j->quals, ctx);
+		return (Node *) newj;
 	}
 
 	if (IsA(node, Query))

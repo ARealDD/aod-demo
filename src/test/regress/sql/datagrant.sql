@@ -323,6 +323,76 @@ UPDATE dg_wv SET c2 = c1;
 RESET ROLE;
 DROP VIEW dg_wv;
 
+--
+-- Optimization (OPT): strict, leakproof conditions on partially readable
+-- columns are rewritten onto the raw column, so indexes can be used.
+-- Results must be identical with the optimization on and off (OPT-1).
+--
+CREATE FUNCTION dg_same(q text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+  on_res text;
+  off_res text;
+  sql text := format('SELECT string_agg(x::text, %L ORDER BY x::text) FROM (%s) x', ' | ', q);
+BEGIN
+  PERFORM set_config('datagrant_unmask_quals', 'on', true);
+  EXECUTE sql INTO on_res;
+  PERFORM set_config('datagrant_unmask_quals', 'off', true);
+  EXECUTE sql INTO off_res;
+  PERFORM set_config('datagrant_unmask_quals', 'on', true);
+  IF on_res IS NOT DISTINCT FROM off_res THEN
+    RETURN 'same: ' || coalesce(on_res, '<no rows>');
+  END IF;
+  RETURN 'DIFFERENT: on=' || coalesce(on_res, '<no rows>') || ' off=' || coalesce(off_res, '<no rows>');
+END $$;
+CREATE FUNCTION dg_echo(text) RETURNS text LANGUAGE plpgsql COST 0.0000001
+  AS $$ BEGIN RAISE NOTICE 'echo saw %', $1; RETURN $1; END $$;
+CREATE INDEX dg_t_b_idx ON dg_t (b);
+SET ROLE regress_dg_user;
+-- covered: comparisons, IN, AND/OR nesting, joins, outer references
+SELECT dg_same($$SELECT id FROM dg_t WHERE b = 'b1'$$);
+SELECT dg_same($$SELECT id FROM dg_t WHERE b = 'b2'$$);
+SELECT dg_same($$SELECT id FROM dg_t WHERE b <> 'b1'$$);
+SELECT dg_same($$SELECT id FROM dg_t WHERE b IN ('b1', 'b2', 'b3')$$);
+SELECT dg_same($$SELECT id FROM dg_t WHERE b > 'b1' OR c = 'c2'$$);
+SELECT dg_same($$SELECT id FROM dg_t WHERE (b = 'b1' OR id = 2) AND c IS NULL$$);
+SELECT dg_same($$SELECT u.b, t.id FROM dg_u u JOIN dg_t t ON t.b = u.b$$);
+SELECT dg_same($$SELECT u.b, t.id FROM dg_u u LEFT JOIN dg_t t ON t.b = u.b$$);
+SELECT dg_same($$SELECT u.b, t.id FROM dg_u u LEFT JOIN dg_t t ON t.b = u.b WHERE t.c = 'c3' OR t.id IS NULL$$);
+SELECT dg_same($$SELECT u.b FROM dg_u u WHERE EXISTS (SELECT 1 FROM dg_t t WHERE t.b = u.b)$$);
+SELECT dg_same($$SELECT t1.id, t2.id FROM dg_t t1 JOIN dg_t t2 ON t1.b = t2.c$$);
+SELECT dg_same($$SELECT * FROM dg_t JOIN dg_u USING (b)$$);
+-- not covered (OPT-4), still identical
+SELECT dg_same($$SELECT id FROM dg_t WHERE NOT (b = 'b2')$$);
+SELECT dg_same($$SELECT id FROM dg_t WHERE b IS NULL$$);
+SELECT dg_same($$SELECT id FROM dg_t WHERE b <> ALL ('{b1}')$$);
+SELECT dg_same($$SELECT id FROM dg_t WHERE coalesce(b, 'z') = 'z'$$);
+SELECT dg_same($$SELECT id FROM dg_t WHERE b LIKE 'b%'$$);
+SELECT dg_same($$SELECT id FROM dg_t WHERE (b = 'b2') IS NOT TRUE$$);
+SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b = 'b1'$$);
+-- the index on the raw column is used; the column condition stays a filter
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b = 'b1';
+SET datagrant_unmask_quals = off;
+EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b = 'b1';
+SET datagrant_unmask_quals = on;
+-- LIKE is not leakproof: no rewrite
+EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b LIKE 'b1%';
+RESET enable_seqscan;
+-- only the operator sees the raw value: other arguments stay masked (OPT-3)
+SELECT id FROM dg_t WHERE b = dg_echo(c) ORDER BY id;
+-- UPDATE ... WHERE: same rows either way
+BEGIN;
+UPDATE dg_w SET c2 = 0 WHERE c1 > 0 RETURNING id;
+ROLLBACK;
+SET datagrant_unmask_quals = off;
+BEGIN;
+UPDATE dg_w SET c2 = 0 WHERE c1 > 0 RETURNING id;
+ROLLBACK;
+RESET datagrant_unmask_quals;
+RESET ROLE;
+DROP INDEX dg_t_b_idx;
+DROP FUNCTION dg_same(text), dg_echo(text);
+
 -- Grants are not tracked in pg_depend: a predicate on a dropped column
 -- fails when used
 ALTER TABLE dg_s DROP COLUMN k;
