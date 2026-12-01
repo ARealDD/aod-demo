@@ -8,8 +8,9 @@ context: |
   - 系统表 pg_datagrant；登记函数 pg_create_data_grant / pg_create_data_filter / pg_drop_data_grant；表选项 data_grants_only。
   - 主要实现：src/backend/rewrite/rewriteDataGrant.c（改写器）、src/backend/commands/datagrant.c（登记与读取）。
   - 回归测试：src/test/regress/sql/datagrant.sql。
-  现有文档（在仓库外，路径相对于 aod/）：
-  - research/pg-demo/datagrant-rules.md：Data Grant 行为约束文档（规则编号 M/REG/EN/RD/FN/WR/WRD/NS/OPT/GAP，含决策记录）。
+  行为规格：openspec/specs/data-grant/spec.md 是基线（需求编号 M/REG/EN/RD/FN/WR/WRD/NS/OPT，已知缺口 GAP），以它为准。
+  仓库外的配套文档（路径相对于 aod/）：
+  - research/pg-demo/datagrant-decisions.md：决策记录、逐条与 Oracle 的对照（一致/扩展/差异）及测试覆盖；变更归档时追加决策。
   - research/pg-demo/datagrant-cell-design.md：设计与实现说明。
   构建与运行（Windows，MSVC + meson）：
   - 编译、安装并重启：C:/Users/zym/pg18dg/pg.sh rebuild；修改系统表后用 rebuild --initdb。

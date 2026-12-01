@@ -1,0 +1,548 @@
+# data-grant Specification
+
+## Purpose
+
+在 PostgreSQL 内核中提供 Oracle Deep Data Security 风格的 Data Grant：按"操作 × 列 × 行谓词"授权，实现单元格级访问控制，无权单元格读出为 NULL。本规格是 Data Grant 全部外部可见行为的基线，实现与测试以此为准；行为变更须通过 OpenSpec 变更流程修改本规格。
+
+需求名称前的编号（M、REG、EN、RD、FN、WR、WRD、NS、OPT）是稳定标识，供决策记录与 Oracle 对照文档引用（`aod/research/pg-demo/datagrant-decisions.md`）。本期不含身份模型：当前用户即当前数据库角色。
+
+## 记号
+
+| 记号 | 含义 |
+|---|---|
+| T、r、c | 受保护的表、表中一行、表中一列 |
+| op | 操作：SELECT、INSERT、UPDATE、DELETE |
+| Gᵢ | 当前用户适用的第 i 条 Grant：对其包含的每个 op 有列集 Cᵢ^op，所有 op 共用行谓词 Pᵢ |
+| Fⱼ | 当前用户适用的第 j 条 Filter：保留列集 C'ⱼ，行谓词 Qⱼ |
+| R^op(r) | 行条件：(∨{ Pᵢ(r) \| op ∈ Gᵢ }) ∧ (∧ⱼ Qⱼ(r))；Filter 部分只在 op = SELECT 时存在 |
+| V_c^op(r) | 单元格条件：∨{ Pᵢ(r) \| c ∈ Cᵢ^op }；op = SELECT 且 c 不在 ∩ⱼ C'ⱼ 中时恒为假 |
+| o、n | 一行修改前的旧值、修改后的新值 |
+| W | 写语句的写入列集（见 WR-2） |
+| 受限用户 | 在开启了 `data_grants_only` 的表上，既非超级用户也非表属主的用户 |
+
+## 示例数据
+
+场景中引用的示例数据如下（均取自回归测试 `src/test/regress/sql/datagrant.sql`）。
+
+**示例 A**：表 `dg_t(id, x, y, a, b, c)`，受限用户 u 有 G1 = `SELECT (id, a, b)` 谓词 `x > 0`，G2 = `SELECT (id, a, c)` 谓词 `y > 0`。行：
+
+| id | x | y | a | b | c |
+|---|---|---|---|---|---|
+| 1 | 1 | -1 | a1 | b1 | c1 |
+| 2 | -1 | 1 | a2 | b2 | c2 |
+| 3 | 1 | 1 | a3 | b3 | c3 |
+| 4 | -1 | -1 | a4 | b4 | c4 |
+| 5 | NULL | 1 | a5 | b5 | c5 |
+| 6 | 1 | -1 | a6 | NULL | c6 |
+
+**示例 B**：表 `emp(id, owner, phone, salary)`，行 1 属于 u，行 2 属于别人。Grant 授给 PUBLIC：`SELECT (id, owner, phone), UPDATE (phone, owner)`，谓词 `owner = current_user`。
+
+**示例 C**：表 `dg_w(id, k, c1, c2)`，受限用户 u 有：
+- g1 = `SELECT (id, c1, c2), UPDATE (id, c1, c2)`，谓词 `c1 > 10`；
+- g2 = `SELECT (id, c2), UPDATE (id, c2), INSERT (id, k, c2), DELETE`，谓词 `k = 1`。
+
+行：r1 = (1, 0, 20, 5) 命中 g1；r2 = (2, 1, 5, 5) 命中 g2，c1 被遮蔽；r3 = (3, 0, 5, 5) 都不命中。k 列完全不可读。
+
+## Requirements
+
+### Requirement: M-1 Grant 的组成
+一条 Grant SHALL 由被授予者、目标表、操作清单和一个行谓词组成。操作清单中的每个操作 MAY 各带列清单；同一条 Grant 的所有操作 SHALL 共用这一个谓词。
+
+#### Scenario: 一条 Grant 带两种操作
+- **WHEN** 表属主登记 `pg_create_data_grant('own', 'emp', 'public', 'SELECT (id, owner, phone), UPDATE (phone, owner)', 'owner = current_user')`
+- **THEN** 系统记录两个操作：SELECT 覆盖 id、owner、phone，UPDATE 覆盖 owner、phone
+- **AND** 两个操作使用同一个谓词 `owner = current_user`
+
+### Requirement: M-2 Filter 只作用于 SELECT
+一条 Filter SHALL 由被授予者、目标表、保留列和行谓词组成，只作用于 SELECT。Filter MUST NOT 单独授予任何权限，只收窄 Grant 授予的 SELECT 范围。
+
+#### Scenario: Filter 收窄读
+- **GIVEN** 表 `dg_f(id, region, note, memo)` 有行 (1, east) 和 (2, west)；受限用户有 Grant `SELECT, INSERT, UPDATE`（全部列、无谓词）和 Filter（保留 id、region、note，谓词 `region = 'east'`）
+- **WHEN** 该用户执行 `SELECT * FROM dg_f`
+- **THEN** 只返回行 1，且 memo 为 NULL
+
+#### Scenario: 只有 Filter 时没有任何权限
+- **WHEN** 受限用户在某表上只有 Filter、没有 Grant，执行 `SELECT count(*)`
+- **THEN** 结果为 0
+
+### Requirement: M-3 组合方式
+同一操作的各条 Grant SHALL 取或；各条 Filter SHALL 取且；两者再取且。不适用于当前用户的 Grant 和 Filter MUST NOT 参与计算。
+
+#### Scenario: 多条 Grant 取并
+- **WHEN** 示例 A 的用户 u 执行 `SELECT id FROM dg_t`
+- **THEN** 返回满足 `x > 0 OR y > 0` 的行 1、2、3、5、6，不返回行 4
+
+#### Scenario: Filter 与 Grant 取交
+- **WHEN** 在示例 A 上再给 u 加 Filter（保留 id、a、c，谓词 `id <> 3`）后执行 `SELECT * FROM dg_t`
+- **THEN** 返回行 1、2、5、6，且 b 列全部为 NULL
+
+#### Scenario: 不适用的 Grant 不参与
+- **WHEN** 一个没有任何适用 Grant 的角色查询示例 A 的表（表上有授给其他角色的 Grant）
+- **THEN** 返回 0 行
+
+### Requirement: M-4 谓词按原值求值
+谓词 SHALL 按行的原始值求值，不受遮蔽影响；谓词结果为 NULL 时 SHALL 按"不满足"处理。
+
+#### Scenario: 谓词为 NULL
+- **WHEN** 示例 A 的用户 u 读取行 5（x 为 NULL，y = 1）
+- **THEN** b 被遮蔽为 NULL，c 返回 c5
+
+### Requirement: M-5 当前用户
+当前用户 SHALL 是当前数据库角色，包括通过角色成员关系继承的身份；授给 PUBLIC 的 Grant SHALL 对所有人适用。
+
+#### Scenario: 通过角色成员关系获得 Grant
+- **GIVEN** 表上有授给角色 mgr 的 Grant `SELECT`（全部列、无谓词），角色 boss 是 mgr 的成员
+- **WHEN** boss 查询该表
+- **THEN** 返回全部行和全部列的原值
+
+### Requirement: M-6 单元格能否执行操作
+单元格 (r, c) 能否执行 op SHALL 由 R^op(r) 与 V_c^op(r) 共同决定，具体规则见读（RD）和写（WR）。
+
+#### Scenario: 同一列在不同行上权限不同
+- **WHEN** 示例 C 的用户 u 查询 `is_column_authorized(c1, 'UPDATE')`
+- **THEN** r1 为真，r2 为假
+
+### Requirement: REG-1 登记 Grant
+系统 SHALL 提供 `pg_create_data_grant(名称, 表, 被授予者, 操作清单, 谓词)` 登记 Grant。被授予者为角色名或 `public`；操作清单默认为 `'SELECT'`；谓词默认为空，表示恒真。
+
+#### Scenario: 使用默认参数
+- **WHEN** 表属主执行 `pg_create_data_grant('g_mgr', 'dg_t', 'mgr')`
+- **THEN** mgr 可以读取全部行、全部列
+
+### Requirement: REG-2 操作清单的写法
+操作清单 SHALL 采用 `操作 [ (列, …) | (ALL COLUMNS EXCEPT 列, …) ] [, …]` 的形式。操作为 SELECT、INSERT、UPDATE、DELETE，不区分大小写；列名规则同 SQL 标识符，可以加双引号。不符合写法时，登记 MUST 报错。
+
+#### Scenario: 排除式列清单
+- **WHEN** 登记 `'SELECT (ALL COLUMNS EXCEPT ssn, salary), UPDATE (name)'`
+- **THEN** SELECT 覆盖除 ssn、salary 外的全部列，UPDATE 只覆盖 name
+
+#### Scenario: 写法错误
+- **WHEN** 操作清单为 `'SELECT (a'`、`'SELECT (a,)'`、`'SELECT (ALL COLUMNS a)'`、`'SELECT UPDATE'` 或 `'TRUNCATE'`
+- **THEN** 登记报错 `invalid privilege list`
+
+### Requirement: REG-3 未写列清单与新增列
+不写列清单的操作 SHALL 覆盖全部列，包括以后新增的列；`ALL COLUMNS EXCEPT` SHALL 覆盖除所列之外的全部列，同样包括以后新增的列（在使用时展开）。
+
+#### Scenario: 新增列自动可见
+- **GIVEN** 用户有 `SELECT (ALL COLUMNS EXCEPT ssn, salary)`
+- **WHEN** 表属主执行 `ALTER TABLE … ADD COLUMN email text` 并写入数据
+- **THEN** 该用户能读到 email 的原值
+
+### Requirement: REG-4 操作清单的约束
+DELETE MUST NOT 带列清单；同一操作 MUST NOT 在清单中出现两次；列 MUST 存在且不能是系统列。违反时登记 SHALL 报错。
+
+#### Scenario: 违反约束
+- **WHEN** 操作清单为 `'DELETE (a)'`、`'SELECT, select'`、`'SELECT (nope)'` 或 `'SELECT (ctid)'`
+- **THEN** 登记分别报错：DELETE 不能带列清单、操作重复、列不存在、系统列不能使用
+
+### Requirement: REG-5 谓词的约束
+谓词 MUST 是单个布尔表达式，只能引用本表的列，MUST NOT 包含子查询、volatile 函数、聚合函数、窗口函数。违反时登记 SHALL 报错。
+
+#### Scenario: 不允许的谓词
+- **WHEN** 谓词为 `x > (SELECT 0)`、`x > random()`、`count(*) > 0`、`x > 0; DROP TABLE dg_t` 或 `x > 0 FROM dg_u`
+- **THEN** 登记报错，表和已有 Grant 不受影响
+
+### Requirement: REG-6 登记 Filter
+系统 SHALL 提供 `pg_create_data_filter(名称, 表, 被授予者, 保留列数组, 谓词)` 登记 Filter。保留列为 NULL 时 SHALL 保留全部列；为空数组时 SHALL 一列都不保留。
+
+#### Scenario: 空的保留列
+- **WHEN** 给受限用户登记保留列为 `'{}'` 的 Filter 后查询
+- **THEN** 可见行照常返回，所有列均为 NULL
+
+### Requirement: REG-7 管理权限与命名
+只有表属主或超级用户 SHALL 能登记、删除 Grant 和 Filter；它们只能登记在普通表上。名称在一张表内 MUST 唯一，Grant 与 Filter 共用同一命名空间。
+
+#### Scenario: 非属主登记
+- **WHEN** 非属主调用 `pg_create_data_grant`
+- **THEN** 报错 `must be owner of table`
+
+#### Scenario: 重名与非普通表
+- **WHEN** 用已存在的名称登记（无论已有的是 Grant 还是 Filter），或者目标是视图
+- **THEN** 分别报错 `already exists` 和 `only supported on plain tables`
+
+### Requirement: REG-8 删除
+`pg_drop_data_grant(名称, 表)` SHALL 删除该名称下的全部操作；删除表时，表上的 Grant 和 Filter SHALL 一并删除。
+
+#### Scenario: 删表连带删除
+- **WHEN** 删除所有带 Grant 的测试表
+- **THEN** `pg_datagrant` 中不再有记录
+
+### Requirement: REG-9 立即生效
+Grant、Filter 的登记和删除 SHALL 立即生效：已缓存的执行计划在下次使用时重新改写。
+
+#### Scenario: 预备语句跟随 Grant 变化
+- **GIVEN** 示例 A 的用户 u 已执行过预备语句 `SELECT id, b, c FROM dg_t`，返回行 1、2、3、5、6
+- **WHEN** 表属主删除 G2 后，u 再次执行该预备语句
+- **THEN** 只返回行 1、3、6，c 全部为 NULL
+
+### Requirement: REG-10 依赖管理（当前行为）
+Grant 未接入 PG 的依赖管理。谓词引用的列被删除或改变类型后，使用该表时 SHALL 报错；被授予的角色被删除后，Grant SHALL 留在系统表中且不再对任何人生效。
+
+#### Scenario: 谓词列被删除
+- **WHEN** 表属主删除谓词引用的列 k，受限用户随后查询该表
+- **THEN** 报错 `references a column that was dropped or changed type`
+
+#### Scenario: 被授予角色被删除
+- **WHEN** 删除一个持有 Grant 的角色
+- **THEN** 删除成功，`pg_datagrant` 中保留该 Grant，其被授予者为已不存在的角色 OID
+
+### Requirement: EN-1 启用开关
+表选项 `data_grants_only` 开启后，Data Grant SHALL 生效；关闭时，表 SHALL 保持 PG 原有行为。
+
+#### Scenario: 未开启时不生效
+- **WHEN** 示例 A 的表登记了 Grant 但未开启 `data_grants_only`，用户 u 执行 `SELECT count(*)`
+- **THEN** 结果为 6
+
+### Requirement: EN-2 豁免
+超级用户和表属主 MUST NOT 受 Data Grant 约束。
+
+#### Scenario: 表属主读取
+- **WHEN** 示例 A 的表属主执行 `SELECT *`
+- **THEN** 返回全部 6 行的原值
+
+### Requirement: EN-3 兼容层
+PG 原有的表权限 SHALL 照常检查：受限用户仍需持有对应的 `GRANT SELECT/INSERT/UPDATE/DELETE`。表上同时开启 RLS 时，RLS 策略 SHALL 与 Data Grant 同时生效（取且）。
+
+#### Scenario: 缺少表权限
+- **WHEN** 受限用户有 Data Grant 但没有表的 SELECT 权限，执行查询
+- **THEN** 报错 `permission denied for table`
+
+#### Scenario: 与 RLS 叠加
+- **WHEN** Data Grant 允许读取全部行，RLS 策略只允许 `id = 1`
+- **THEN** 受限用户只看到行 1
+
+### Requirement: EN-4 视图
+经普通视图访问时，SHALL 按视图属主计算（属主豁免时不受约束）；经 security_invoker 视图访问时，SHALL 按调用者计算，读和写都一样。
+
+#### Scenario: 两种视图
+- **WHEN** 示例 A 的表属主建普通视图和 security_invoker 视图，u 分别查询
+- **THEN** 经普通视图看到全部原值，经 security_invoker 视图看到与直接查表相同的遮蔽结果
+
+### Requirement: EN-5 计划缓存
+同一个预备语句或缓存计划，在切换当前角色后、或在 Grant、Filter、表选项变化后，SHALL 在下次执行时重新改写。
+
+#### Scenario: 切换角色
+- **WHEN** 同一个预备语句先由表属主执行、再 `SET ROLE` 为 u 执行
+- **THEN** 前者返回原值，后者返回遮蔽结果
+
+### Requirement: RD-1 行可见性
+受限用户 SHALL 只看到 R^SELECT 为真的行。用户在该表上没有任何 SELECT Grant 时，查询 SHALL 返回 0 行而不报错。
+
+#### Scenario: 不满足任何 Grant 的行
+- **WHEN** 示例 A 的用户 u 查询
+- **THEN** 行 4 不返回
+
+### Requirement: RD-2 单元格遮蔽
+可见行上 V_c^SELECT 为假的单元格 SHALL 返回 NULL；不被任何 SELECT Grant 覆盖或被 Filter 去掉的列 SHALL 整列为 NULL。
+
+#### Scenario: 示例 A 的结果
+- **WHEN** 示例 A 的用户 u 执行 `SELECT * FROM dg_t ORDER BY id`
+- **THEN** 结果为 (1, NULL, NULL, a1, b1, NULL)、(2, NULL, NULL, a2, NULL, c2)、(3, NULL, NULL, a3, b3, c3)、(5, NULL, NULL, a5, NULL, c5)、(6, NULL, NULL, a6, NULL, NULL)
+
+### Requirement: RD-3 遮蔽在读出时生效
+WHERE、JOIN、ORDER BY、GROUP BY、聚合和窗口函数 SHALL 只看到遮蔽后的值；用户自定义函数 MUST NOT 看到原值，也 MUST NOT 看到 R^SELECT 之外的行。
+
+#### Scenario: 不能用条件探测被遮蔽的值
+- **WHEN** 示例 A 的用户 u 执行 `SELECT id FROM dg_t WHERE b = 'b2'`
+- **THEN** 返回 0 行
+
+#### Scenario: 用户函数只看到遮蔽值
+- **WHEN** u 在 WHERE 中调用一个会输出参数的低代价函数 `f(a || '/' || coalesce(b, '-'))`
+- **THEN** 函数只收到 a1/b1、a2/-、a3/b3、a5/-、a6/- 五个值
+
+### Requirement: RD-4 读取方式
+子查询、CTE、视图、LATERAL、子查询对外层的引用、整行引用 SHALL 适用同一遮蔽规则；外连接补出的空行，其整行引用 SHALL 仍为 NULL。
+
+#### Scenario: 整行引用
+- **WHEN** 示例 A 的用户 u 执行 `SELECT row_to_json(t) FROM dg_t t`
+- **THEN** 每行 JSON 中 x、y 为 null，b、c 按 RD-2 遮蔽
+
+#### Scenario: 外连接
+- **WHEN** u 执行 `SELECT u.b, t IS NULL FROM dg_u u LEFT JOIN dg_t t ON t.b = u.b`（dg_u 含 b1、b2、zz）
+- **THEN** b1 匹配到行 1；b2、zz 未匹配，`t IS NULL` 为真
+
+### Requirement: RD-5 读出后写出
+`COPY t TO`、`INSERT … SELECT`、`CREATE TABLE AS` SHALL 读到并写出遮蔽后的值。
+
+#### Scenario: COPY TO
+- **WHEN** 示例 A 的用户 u 执行 `COPY dg_t TO stdout`
+- **THEN** 输出 5 行，内容与 RD-2 的结果相同
+
+### Requirement: RD-6 统计上的影响
+`count(*)` SHALL 计入有遮蔽单元格的行；`count(列)`、`sum` 等 SHALL 忽略遮蔽值；GROUP BY SHALL 把原本为 NULL 与被遮蔽为 NULL 的值归为同一组。
+
+#### Scenario: 计数
+- **WHEN** 示例 A 的用户 u 执行 `SELECT count(*), count(b), count(c), count(x) FROM dg_t`
+- **THEN** 结果为 5、2、3、0
+
+### Requirement: RD-7 系统列
+系统列（如 ctid）MUST NOT 被遮蔽。
+
+#### Scenario: 读取 ctid
+- **WHEN** 受限用户查询 `SELECT ctid, id`
+- **THEN** 可见行的 ctid 返回实际值
+
+### Requirement: RD-8 加锁读
+`SELECT … FOR UPDATE/SHARE` SHALL 只按 SELECT 的规则处理，不要求行可更新。
+
+#### Scenario: 只有 SELECT Grant 时加锁
+- **WHEN** 只有 SELECT Grant 的受限用户执行 `SELECT id FROM t FOR UPDATE`
+- **THEN** 返回全部可见行，不报错
+
+### Requirement: FN-1 判别能否读
+`is_column_authorized(列)` SHALL 返回这一行的这个单元格能否读，用于区分原本为 NULL 与因无权而为 NULL。
+
+#### Scenario: 区分两种 NULL
+- **WHEN** 示例 A 的用户 u 查询行 6 的 `b, is_column_authorized(b)` 和行 2 的同样内容
+- **THEN** 行 6 为 (NULL, 真)，行 2 为 (NULL, 假)
+
+### Requirement: FN-2 判别能否执行操作
+`is_column_authorized(列, 操作)` SHALL 返回这个单元格能否执行该操作，操作取 `'SELECT'`、`'INSERT'` 或 `'UPDATE'`。`'UPDATE'` 为真表示一条只写这一列的 UPDATE 在这一行上不会被跳过；新值能否通过事后校验不在判断范围内。
+
+#### Scenario: 判断可写
+- **WHEN** 示例 C 的用户 u 查询 `is_column_authorized(c2, 'UPDATE')` 和 `is_column_authorized(k, 'INSERT')`
+- **THEN** c2 在 r1、r2 上都为真；k 在 r1 上为假，在 r2 上为真
+
+### Requirement: FN-3 不支持 DELETE
+`is_column_authorized` 的操作参数 MUST NOT 为 `'DELETE'`，因为 DELETE 是整行操作。
+
+#### Scenario: 传入 DELETE
+- **WHEN** 调用 `is_column_authorized(c1, 'DELETE')`
+- **THEN** 报错 `invalid operation "DELETE"`
+
+### Requirement: FN-4 参数必须是列
+`is_column_authorized` 的第一个参数 MUST 直接写列名（可带表别名），并且是本查询或外层查询 FROM 中直接出现的表的列；传字符串常量、表达式或视图的列时，SHALL 在执行时报错。
+
+#### Scenario: 传入表达式
+- **WHEN** 调用 `is_column_authorized(b || 'x')`、`is_column_authorized('salary')` 或传入视图的列
+- **THEN** 报错 `argument of is_column_authorized must be a column of a table referenced directly in the query`
+
+### Requirement: FN-5 恒为真的情况
+对未受保护的表、豁免用户和系统列，`is_column_authorized` SHALL 恒为真。
+
+#### Scenario: 未受保护的表
+- **WHEN** 对未开启 `data_grants_only` 的表调用 `is_column_authorized(b)`
+- **THEN** 每行都为真
+
+### Requirement: FN-6 在 RETURNING 中
+`is_column_authorized` 用在 RETURNING 中时，SHALL 按返回的那一版行（旧值或新值）求值。
+
+#### Scenario: 更新后不再可读
+- **GIVEN** SELECT Grant 的谓词为 `status = 'open'`，UPDATE Grant 覆盖 status
+- **WHEN** 受限用户执行 `UPDATE t SET status = 'closed' WHERE id = 1 RETURNING is_column_authorized(note)`
+- **THEN** 返回假
+
+### Requirement: FN-7 用于筛选
+`is_column_authorized` SHALL 可以用在 WHERE 中，按"能做什么"筛选行。
+
+#### Scenario: 筛选可读的行
+- **WHEN** 示例 A 的用户 u 执行 `SELECT id FROM dg_t WHERE is_column_authorized(c)`
+- **THEN** 返回行 2、3、5
+
+### Requirement: WR-1 只能修改看得见的行
+UPDATE 和 DELETE SHALL 只作用于 R^SELECT 为真的行。单元格 MAY 可写而不可读。
+
+#### Scenario: 修改别人的行
+- **WHEN** 示例 B 中 u 执行 `UPDATE emp SET phone = 'x'`
+- **THEN** 只更新行 1，行 2 被跳过，结果为 `UPDATE 1`
+
+#### Scenario: 可写不可读
+- **GIVEN** 用户有 `SELECT (id)` 和 `UPDATE (pw)`
+- **WHEN** 执行 `UPDATE c2 SET pw = 'new' WHERE id = 1`
+- **THEN** 更新成功，但该用户读到的 pw 仍为 NULL
+
+### Requirement: WR-2 写入列集
+写入列集 W SHALL 按语句中写出的列确定：UPDATE 取 SET 列表，INSERT 取显式给出的列（不写列名时，按提供的值对应到前几列）。判断 MUST NOT 依赖值是否真的变化；未写出的列取默认值，不参与判断。
+
+#### Scenario: 未授权的列出现在 SET 中
+- **WHEN** 示例 B 中 u 执行 `UPDATE emp SET phone = 'y', salary = 0`
+- **THEN** 两行都被跳过，结果为 `UPDATE 0`
+
+### Requirement: WR-3 UPDATE 的前置与后置条件
+UPDATE 中，旧值不满足 R^SELECT(o) ∧ R^UPDATE(o) ∧（对 W 中每一列 c：V_c^UPDATE(o)）的行 SHALL 被跳过；新值不满足 R^UPDATE(n) ∧（对 W 中每一列 c：V_c^UPDATE(n)）时，整条语句 SHALL 报错。
+
+#### Scenario: 把行改出范围
+- **WHEN** 示例 B 中 u 执行 `UPDATE emp SET owner = '<另一个用户>'`
+- **THEN** 报错 `new row violates data grants for table "emp"`，数据不变
+
+#### Scenario: 把单元格改出范围
+- **WHEN** 示例 C 中 u 执行 `UPDATE dg_w SET c1 = 5 WHERE id = 1`
+- **THEN** 报错 `new row violates data grants`
+
+### Requirement: WR-4 DELETE
+DELETE 中，不满足 R^SELECT(o) ∧ R^DELETE(o) 的行 SHALL 被跳过。
+
+#### Scenario: 只删有 DELETE 权限的行
+- **WHEN** 示例 C 中 u 执行 `DELETE FROM dg_w`
+- **THEN** 只删除 r2
+
+### Requirement: WR-5 INSERT
+INSERT 中，新行不满足 R^INSERT(n) ∧（对 W 中每一列 c：V_c^INSERT(n)）时，整条语句 SHALL 报错。
+
+#### Scenario: 插入范围外的行或列
+- **WHEN** 示例 C 中 u 执行 `INSERT INTO dg_w (id, k, c2) VALUES (9, 0, 9)` 或 `INSERT INTO dg_w (id, k, c1) VALUES (9, 1, 9)`
+- **THEN** 都报错 `new row violates data grants`
+
+#### Scenario: 插入范围内的行
+- **WHEN** u 执行 `INSERT INTO dg_w (id, k, c2) VALUES (9, 1, 9)`
+- **THEN** 插入成功
+
+### Requirement: WR-6 跳过与报错的分界
+按旧值判断不在写范围内的行或单元格 SHALL 被跳过，效果与 WHERE 没有选中相同，且不计入影响行数；调用方给出的新值越出范围时 SHALL 报错。
+
+#### Scenario: 同一语句中的两种情况
+- **WHEN** 示例 B 中 u 执行 `UPDATE emp SET owner = '<另一个用户>'`
+- **THEN** 行 2 因旧值不在范围内被跳过，行 1 因新值越出范围导致整条语句报错
+
+### Requirement: WR-7 完全没有权限
+UPDATE、DELETE 要求至少有一条该操作的 Grant 和至少一条 SELECT Grant；INSERT 要求至少有一条 INSERT Grant。不满足时，整条语句 SHALL 在执行前报错。
+
+#### Scenario: 没有对应 Grant
+- **WHEN** 示例 B 中 u 执行 `DELETE FROM emp` 或 `INSERT INTO emp …`
+- **THEN** 报错 `permission denied for table emp`，详情为 `No data grant allows DELETE`（或 INSERT）
+
+#### Scenario: 没有 SELECT Grant
+- **WHEN** 只有 `UPDATE (pw)` 的用户执行 `UPDATE c2 SET pw = 'new'`
+- **THEN** 报错，详情为 `No data grant allows SELECT on this table`
+
+### Requirement: WR-8 Filter 不约束写
+Filter 的行条件和保留列 MUST NOT 限制写入的列或新值，只通过 WR-1 间接限制可修改的行。
+
+#### Scenario: 写入 Filter 范围外
+- **GIVEN** M-2 场景中的 `dg_f`
+- **WHEN** 用户执行 `UPDATE dg_f SET memo = 'x'`、`UPDATE dg_f SET region = 'west' WHERE id = 1` 和 `INSERT INTO dg_f VALUES (3, 'west', …)`
+- **THEN** 三条语句都成功；第一条只更新行 1（行 2 不可见）
+
+### Requirement: WR-9 触发器与生成列
+BEFORE 触发器、生成列改动的列 MUST NOT 计入 W；WR-3、WR-5 的事后校验 SHALL 在触发器执行之后的新行上进行。
+
+#### Scenario: 触发器把谓词列改出范围
+- **GIVEN** Grant 谓词为 `id >= 1`，BEFORE UPDATE 触发器把 id 改为 -1
+- **WHEN** 受限用户执行只写 b 的 UPDATE
+- **THEN** 报错 `new row violates data grants`
+
+### Requirement: WR-10 经视图写入
+经视图写入时，SHALL 按 EN-4 确定身份，规则与直接写基表相同。
+
+#### Scenario: security_invoker 视图
+- **WHEN** 示例 C 的用户 u 经 security_invoker 视图执行 `UPDATE … SET c2 = c1`
+- **THEN** 与直接对 dg_w 执行时一样报错（见 WRD-3）
+
+### Requirement: WRD-1 WHERE 与 RETURNING 用遮蔽值
+写语句中的 WHERE 和 RETURNING SHALL 读到遮蔽后的值，与 SELECT 一致。
+
+#### Scenario: 预览与修改选中相同的行
+- **WHEN** 示例 C 中 u 执行 `UPDATE dg_w SET c2 = 0 WHERE c1 > 0`
+- **THEN** 只更新 r1，与 `SELECT id FROM dg_w WHERE c1 > 0` 选中的行相同
+
+### Requirement: WRD-2 完全不可读的列
+写语句的 WHERE 或 SET 右侧 MUST NOT 引用当前用户完全不可读的列（没有任何 SELECT Grant 覆盖，或被 Filter 去掉）；否则 SHALL 在改写阶段报错。整行引用视为引用了全部列。
+
+#### Scenario: 引用不可读的列
+- **WHEN** 示例 C 中 u 执行 `UPDATE dg_w SET c2 = 0 WHERE k = 1`、`UPDATE dg_w SET c2 = k` 或 `UPDATE dg_w SET c2 = 0 WHERE dg_w IS NOT NULL`
+- **THEN** 都报错 `column "k" of table "dg_w" is not readable under data grants`
+
+### Requirement: WRD-3 SET 直接读到遮蔽单元格
+SET 右侧直接引用的单元格（属于目标表，或 `UPDATE … FROM` 中的表）在某个实际被更新的行上不可读时，整条语句 SHALL 报错。判断依据是是否读取了该单元格，而不是结果是否为 NULL。
+
+#### Scenario: 读到遮蔽单元格
+- **WHEN** 示例 C 中 u 执行 `UPDATE dg_w SET c2 = c1 WHERE id IN (1, 2)` 或 `UPDATE dg_w SET c2 = coalesce(c1, 0) WHERE id = 2`
+- **THEN** 报错 `new value depends on a cell of column "c1" … that is not readable`，并提示在 WHERE 中加 `is_column_authorized`
+
+#### Scenario: 显式排除不可读的行
+- **WHEN** u 执行 `UPDATE dg_w SET c2 = c1 WHERE id IN (1, 2) AND is_column_authorized(c1)`
+- **THEN** 只更新 r1，c2 变为 20
+
+### Requirement: WRD-4 嵌套 SELECT 中的读
+写语句中嵌套的 SELECT（SET 中的子查询、`INSERT … SELECT`、CTE、FROM 中的子查询）读取受保护表时 SHALL 按 SELECT 规则遮蔽，读到 NULL 而不报错。
+
+#### Scenario: 子查询读到遮蔽值
+- **GIVEN** 表 c4u 的 secret 列只在 `k = 1` 的行上可读；目标表 c4t 有行 (1, v1)、(2, v2)
+- **WHEN** 受限用户执行 `UPDATE c4t SET v = (SELECT secret FROM c4u WHERE c4u.id = c4t.id)`
+- **THEN** 更新 2 行，c4t 行 2 的 v 变为 NULL
+
+#### Scenario: 直接引用时仍报错
+- **WHEN** 同一用户执行 `UPDATE c4t SET v = c4u.secret FROM c4u WHERE c4t.id = c4u.id`
+- **THEN** 按 WRD-3 报错
+
+### Requirement: WRD-5 RETURNING 的遮蔽
+RETURNING SHALL 按返回的那一版行遮蔽：UPDATE、INSERT 返回新值，DELETE 返回旧值。返回新值时，若新行已不满足 R^SELECT，所有列 SHALL 返回 NULL 而不报错，该行仍计入影响行数。
+
+#### Scenario: 更新后不再可读
+- **GIVEN** SELECT Grant 的谓词为 `status = 'open'`，UPDATE Grant 覆盖 status
+- **WHEN** 受限用户执行 `UPDATE dg_r SET status = 'closed' RETURNING *`
+- **THEN** 返回一行全 NULL，结果为 `UPDATE 1`
+
+### Requirement: NS-1 ON CONFLICT 与 MERGE
+受限用户以受保护表为目标执行 `INSERT … ON CONFLICT` 或 MERGE 时，SHALL 报错。
+
+#### Scenario: 不支持的语句
+- **WHEN** 示例 C 中 u 执行 `INSERT … ON CONFLICT DO NOTHING` 或 `MERGE INTO dg_w …`
+- **THEN** 报错 `is not supported on table "dg_w" protected by data grants`
+
+### Requirement: NS-2 COPY FROM
+受限用户对受保护表执行 `COPY … FROM` 时 SHALL 报错。
+
+#### Scenario: COPY FROM
+- **WHEN** 示例 A 的用户 u 执行 `COPY dg_t FROM stdin`
+- **THEN** 报错 `COPY FROM not supported on table "dg_t" protected by data grants`
+
+### Requirement: NS-3 TRUNCATE
+TRUNCATE MUST NOT 受 Data Grant 约束，只由 PG 的 TRUNCATE 权限控制。
+
+#### Scenario: 有 TRUNCATE 权限的受限用户
+- **WHEN** 持有表 TRUNCATE 权限的受限用户执行 TRUNCATE
+- **THEN** 执行成功
+
+### Requirement: OPT-1 优化不改变结果
+所有优化对任何查询、任何用户返回的行、值、影响行数和报错 SHALL 与不优化时完全相同。
+
+#### Scenario: 开关两种状态下结果一致
+- **WHEN** 回归测试中的 18 条查询分别在 `datagrant_unmask_quals` 开、关时执行
+- **THEN** 两次结果逐条相同
+
+### Requirement: OPT-2 遮蔽列上的条件改写回原列
+形如 p(…, m(c), …) 的条件 SHALL 改写为 V_c AND p(…, c, …)，以便使用 c 上的索引或用于 hash / merge join，前提是同时满足：p 是运算符（含 `= ANY(数组)`，不含 `<> ALL(数组)`）且其函数为 strict 和 leakproof；c 直接作为 p 的参数（不含视图、子查询、CTE 的输出列）；p 位于 WHERE 或 JOIN ON 中只经过 AND / OR 的位置；c 为部分可读列。
+
+#### Scenario: 使用原列上的索引
+- **GIVEN** 示例 A 的表在 b 上有索引
+- **WHEN** u 执行 `SELECT id FROM dg_t WHERE b = 'b1'`
+- **THEN** 计划为 `Index Cond: (b = 'b1')`，列条件 `x > 0` 作为过滤条件保留
+
+### Requirement: OPT-3 只有运算本身接触原值
+按 OPT-2 改写后，只有运算符 p 本身 SHALL 接触被遮蔽的原值；p 的其他参数 SHALL 仍按遮蔽后的值计算。
+
+#### Scenario: 其他参数仍被遮蔽
+- **WHEN** 示例 A 的用户 u 执行 `SELECT id FROM dg_t WHERE b = f(c)`，f 输出其参数
+- **THEN** f 只收到遮蔽后的 c 值
+
+### Requirement: OPT-4 不改写的条件
+不满足 OPT-2 的条件 SHALL 保持先遮蔽、再比较，包括：条件本身不支持索引；运算不是 leakproof（numeric 比较、LIKE、正则、列被函数包裹），且 OR 中任一分支属于此类时整个 OR 不改写；结果依赖遮蔽后的值（`IS NULL`、`coalesce`、ORDER BY、GROUP BY、min/max）；条件引用视图、FROM 子查询、CTE 的输出列，`IN (子查询)` 中的比较，以及 NOT 之下的条件。
+
+#### Scenario: LIKE 不改写
+- **WHEN** u 执行 `SELECT id FROM dg_t WHERE b LIKE 'b1%'`
+- **THEN** 计划中的条件为 `CASE WHEN (x > 0) THEN b ELSE NULL END ~~ 'b1%'`，不使用 b 上的索引
+
+### Requirement: OPT-5 临时开关
+会话参数 `datagrant_unmask_quals`（默认开启）SHALL 控制 OPT-2；关闭后安全语义不变。该参数为临时参数，后续删除。
+
+#### Scenario: 关闭开关
+- **WHEN** 执行 `SET datagrant_unmask_quals = off` 后查询 OPT-2 场景中的语句
+- **THEN** 计划不使用 b 上的索引，结果与开启时相同
+
+## 已知缺口
+
+以下是当前实现的已知不足，不是行为承诺；改进时通过变更流程处理。
+
+| 编号 | 缺口 | 说明 |
+|---|---|---|
+| GAP-1 | 约束检查可能透露隐藏数据 | 唯一键、外键检查不受 Data Grant 约束，插入失败可能说明某个看不见的值存在。与 PG RLS 文档说明的情况相同 |
+| GAP-2 | 统计视图、EXPLAIN 的行数估计不受控 | 与 PG RLS 相同。OPT-2 生效后，规划器用原始列的统计信息估算条件的选择率，受限用户在 EXPLAIN 中看到的行数估计反映原始数据的分布 |
+| GAP-3 | 部分条件仍用不上索引 | 见 OPT-4。视图、子查询、CTE、IN 子查询、NOT 原理上可以改写，属于实现缺口，视图和子查询的影响较大；非 leakproof 运算需要单独评估 |
+| GAP-4 | 没有接入依赖管理 | 见 REG-10 |
+| GAP-5 | 只支持普通表 | 分区表、继承子表、视图上不能登记 |
+| GAP-6 | `SELECT … FOR UPDATE` 不要求行可更新 | 见 RD-8；PG RLS 会同时套用 UPDATE 策略 |
+| GAP-7 | 角色成员关系变化后，缓存计划不会自动重新改写 | 只有切换当前角色时才重新改写，与 PG RLS 相同 |
+| GAP-8 | 嵌套 SELECT 可能写入 NULL | WRD-4 的后果，与 Oracle 行为一致 |
+| GAP-9 | 函数内部执行的查询 | SECURITY DEFINER 函数按函数属主计算；属主是豁免用户时，函数内的查询不受约束 |
+| GAP-10 | 查询耗时可能有细微差别 | OPT-2 生效后，按索引查找会先访问 V_c 为假的行再过滤掉，与 PG RLS 对 leakproof 条件的处理相同 |
