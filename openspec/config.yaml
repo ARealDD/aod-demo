@@ -8,10 +8,8 @@ context: |
   - 系统表 pg_datagrant；登记函数 pg_create_data_grant / pg_create_data_filter / pg_drop_data_grant；表选项 data_grants_only。
   - 主要实现：src/backend/rewrite/rewriteDataGrant.c（改写器）、src/backend/commands/datagrant.c（登记与读取）。
   - 回归测试：src/test/regress/sql/datagrant.sql。
-  行为规格：openspec/specs/data-grant/spec.md 是基线（需求编号 M/REG/EN/RD/FN/WR/WRD/NS/OPT，已知缺口 GAP），以它为准。
-  仓库外的配套文档（路径相对于 aod/）：
-  - research/pg-demo/datagrant-decisions.md：决策记录、逐条与 Oracle 的对照（一致/扩展/差异）及测试覆盖；变更归档时追加决策。
-  - research/pg-demo/datagrant-cell-design.md：设计与实现说明。
+  需求基线：openspec/specs/data-grant/spec.md，自成一体，以它为准。
+  仓库外的参考文档（路径相对于 aod/，不作为需求依据）：research/pg-demo/datagrant-cell-design.md（设计与实现说明）。
   构建与运行（Windows，MSVC + meson）：
   - 编译、安装并重启：C:/Users/zym/pg18dg/pg.sh rebuild；修改系统表后用 rebuild --initdb。
   - 回归测试：在 C:/Users/zym/pg18dg/build 下运行 env.bat meson test --suite setup --suite regress。
@@ -27,6 +25,9 @@ rules:
     - 使用中文撰写，措辞平和、工程化
   specs:
     - 使用中文撰写；每条需求给出可验证的场景
+    - 规格自成一体：不引用外部文档、测试文件或其他产品作为依据，不记录决策过程和来源，只写结果
+    - 需求不编号，用描述性名称；名称在本规格内唯一，引用其他需求时写需求名
+    - 计划和待办不写进规格，只写当前行为；当前实现的不足写进"已知限制"
   design:
     - 使用中文撰写；涉及 PG 源码时写出文件与行号
   tasks:
