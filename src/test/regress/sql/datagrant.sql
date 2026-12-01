@@ -361,10 +361,16 @@ SELECT dg_same($$SELECT u.b, t.id FROM dg_u u LEFT JOIN dg_t t ON t.b = u.b WHER
 SELECT dg_same($$SELECT u.b FROM dg_u u WHERE EXISTS (SELECT 1 FROM dg_t t WHERE t.b = u.b)$$);
 SELECT dg_same($$SELECT t1.id, t2.id FROM dg_t t1 JOIN dg_t t2 ON t1.b = t2.c$$);
 SELECT dg_same($$SELECT * FROM dg_t JOIN dg_u USING (b)$$);
--- not covered (OPT-4), still identical
-SELECT dg_same($$SELECT id FROM dg_t WHERE NOT (b = 'b2')$$);
+-- IN (subquery): rewritten onto the raw column (OPT-4)
+SELECT dg_same($$SELECT id FROM dg_t WHERE b IN (SELECT b FROM dg_u)$$);
+SELECT dg_same($$SELECT id FROM dg_t t WHERE b IN (SELECT u.b FROM dg_u u WHERE u.b <> t.a)$$);
+-- NOT over a strict, leakproof operator: rewritten onto the raw column (OPT-4)
+SELECT dg_same($$SELECT id FROM dg_t WHERE NOT (b <> 'b1')$$);
+SELECT dg_same($$SELECT id FROM dg_t WHERE id = 5 OR NOT (b <> 'b1')$$);
+-- OPT-4 does not reach these; results still identical
 SELECT dg_same($$SELECT id FROM dg_t WHERE b IS NULL$$);
 SELECT dg_same($$SELECT id FROM dg_t WHERE b <> ALL ('{b1}')$$);
+SELECT dg_same($$SELECT id FROM dg_t WHERE b <> ALL (SELECT b FROM dg_u)$$);
 SELECT dg_same($$SELECT id FROM dg_t WHERE coalesce(b, 'z') = 'z'$$);
 SELECT dg_same($$SELECT id FROM dg_t WHERE b LIKE 'b%'$$);
 SELECT dg_same($$SELECT id FROM dg_t WHERE (b = 'b2') IS NOT TRUE$$);
@@ -375,9 +381,15 @@ EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b = 'b1';
 SET datagrant_unmask_quals = off;
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b = 'b1';
 SET datagrant_unmask_quals = on;
+-- NOT over a strict, leakproof operator: the raw column's index is used (OPT-4)
+EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE NOT (b <> 'b1');
 -- LIKE is not leakproof: no rewrite
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b LIKE 'b1%';
 RESET enable_seqscan;
+-- IN (subquery): the semijoin condition is on the raw column (OPT-4)
+SET enable_nestloop = off;
+EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b IN (SELECT b FROM dg_u);
+RESET enable_nestloop;
 -- only the operator sees the raw value: other arguments stay masked (OPT-3)
 SELECT id FROM dg_t WHERE b = dg_echo(c) ORDER BY id;
 -- UPDATE ... WHERE: same rows either way

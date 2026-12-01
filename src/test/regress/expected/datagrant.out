@@ -949,13 +949,33 @@ SELECT dg_same($$SELECT * FROM dg_t JOIN dg_u USING (b)$$);
  same: <no rows>
 (1 row)
 
--- not covered (OPT-4), still identical
-SELECT dg_same($$SELECT id FROM dg_t WHERE NOT (b = 'b2')$$);
-     dg_same     
------------------
- same: (1) | (3)
+-- IN (subquery): rewritten onto the raw column (OPT-4)
+SELECT dg_same($$SELECT id FROM dg_t WHERE b IN (SELECT b FROM dg_u)$$);
+  dg_same  
+-----------
+ same: (1)
 (1 row)
 
+SELECT dg_same($$SELECT id FROM dg_t t WHERE b IN (SELECT u.b FROM dg_u u WHERE u.b <> t.a)$$);
+  dg_same  
+-----------
+ same: (1)
+(1 row)
+
+-- NOT over a strict, leakproof operator: rewritten onto the raw column (OPT-4)
+SELECT dg_same($$SELECT id FROM dg_t WHERE NOT (b <> 'b1')$$);
+  dg_same  
+-----------
+ same: (1)
+(1 row)
+
+SELECT dg_same($$SELECT id FROM dg_t WHERE id = 5 OR NOT (b <> 'b1')$$);
+     dg_same     
+-----------------
+ same: (1) | (5)
+(1 row)
+
+-- OPT-4 does not reach these; results still identical
 SELECT dg_same($$SELECT id FROM dg_t WHERE b IS NULL$$);
         dg_same        
 -----------------------
@@ -966,6 +986,12 @@ SELECT dg_same($$SELECT id FROM dg_t WHERE b <> ALL ('{b1}')$$);
   dg_same  
 -----------
  same: (3)
+(1 row)
+
+SELECT dg_same($$SELECT id FROM dg_t WHERE b <> ALL (SELECT b FROM dg_u)$$);
+     dg_same     
+-----------------
+ same: <no rows>
 (1 row)
 
 SELECT dg_same($$SELECT id FROM dg_t WHERE coalesce(b, 'z') = 'z'$$);
@@ -1012,6 +1038,15 @@ EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b = 'b1';
 (3 rows)
 
 SET datagrant_unmask_quals = on;
+-- NOT over a strict, leakproof operator: the raw column's index is used (OPT-4)
+EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE NOT (b <> 'b1');
+                  QUERY PLAN                  
+----------------------------------------------
+ Index Scan using dg_t_b_idx on dg_t
+   Index Cond: (b = 'b1'::text)
+   Filter: ((x > 0) AND ((x > 0) OR (y > 0)))
+(3 rows)
+
 -- LIKE is not leakproof: no rewrite
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b LIKE 'b1%';
                                              QUERY PLAN                                             
@@ -1022,6 +1057,20 @@ EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b LIKE 'b1%';
 (3 rows)
 
 RESET enable_seqscan;
+-- IN (subquery): the semijoin condition is on the raw column (OPT-4)
+SET enable_nestloop = off;
+EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b IN (SELECT b FROM dg_u);
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Hash Right Semi Join
+   Hash Cond: (dg_u.b = dg_t.b)
+   ->  Seq Scan on dg_u
+   ->  Hash
+         ->  Seq Scan on dg_t
+               Filter: ((x > 0) AND ((x > 0) OR (y > 0)))
+(6 rows)
+
+RESET enable_nestloop;
 -- only the operator sees the raw value: other arguments stay masked (OPT-3)
 SELECT id FROM dg_t WHERE b = dg_echo(c) ORDER BY id;
 NOTICE:  echo saw <NULL>

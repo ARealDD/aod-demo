@@ -983,19 +983,22 @@ partially_masked_var(datagrant_mutator_context *ctx, Node *arg)
 }
 
 /*
- * Rewrite p(..., m(c), ...) as "V_c AND p(..., c, ...)" for a strict,
- * leakproof operator p whose argument is directly a partially readable
- * column c (OPT-2).  Only valid where a NULL result means the same as
- * false (see mutate_qual).  Returns NULL if not applicable.
+ * Core of OPT-2.  Given a strict, leakproof operator p(..., m(c), ...) whose
+ * argument is directly a partially readable column c, rebuild p with the raw
+ * column(s) restored and append each V_c condition to *conds.  Other
+ * arguments are masked as usual (OPT-3).  Returns NULL (leaving *conds
+ * untouched) when p is not strict+leakproof or has no partially masked column
+ * argument.
  *
- * Only p itself sees the raw value; its other arguments are masked as
- * usual (OPT-3).
+ * The caller combines the V_c conditions with the returned node.  Where the
+ * node sits relative to its conditions depends on the context: a bare qual
+ * uses "V_c AND p(c)", a NOT uses "V_c AND NOT p(c)", and the testexpr of an
+ * ANY sublink keeps p(c) as the testexpr while V_c is hoisted out.
  */
 static Node *
-unmask_operator(Node *node, Oid funcid, List *args,
-				datagrant_mutator_context *ctx)
+unmask_operator_core(Node *node, Oid funcid, List *args,
+					 datagrant_mutator_context *ctx, List **conds)
 {
-	List	   *conds = NIL;
 	List	   *newargs = NIL;
 	bool		any = false;
 	Node	   *newnode;
@@ -1026,7 +1029,7 @@ unmask_operator(Node *node, Oid funcid, List *args,
 										 var0);
 			if (var->varlevelsup > 0)
 				IncrementVarSublevelsUp(cond, var->varlevelsup, 0);
-			conds = list_append_unique(conds, cond);
+			*conds = list_append_unique(*conds, cond);
 			newargs = lappend(newargs, copyObject(arg));
 		}
 		else
@@ -1048,6 +1051,23 @@ unmask_operator(Node *node, Oid funcid, List *args,
 		newnode = (Node *) op;
 	}
 
+	return newnode;
+}
+
+/*
+ * Rewrite p(..., m(c), ...) as "V_c AND p(..., c, ...)" in a qual position
+ * (OPT-2).  Only valid where a NULL result means the same as false (see
+ * mutate_qual).  Returns NULL if not applicable.
+ */
+static Node *
+unmask_operator(Node *node, Oid funcid, List *args,
+				datagrant_mutator_context *ctx)
+{
+	List	   *conds = NIL;
+	Node	   *newnode = unmask_operator_core(node, funcid, args, ctx, &conds);
+
+	if (newnode == NULL)
+		return NULL;
 	return (Node *) make_andclause(lappend(conds, newnode));
 }
 
@@ -1085,6 +1105,65 @@ mutate_qual(Node *node, datagrant_mutator_context *ctx)
 		foreach_ptr(Node, arg, b->args)
 			args = lappend(args, mutate_qual(arg, ctx));
 		return (Node *) makeBoolExpr(b->boolop, args, b->location);
+	}
+
+	/*
+	 * NOT p(m(c)) -> V_c AND NOT p(c): the operator is rewritten onto the raw
+	 * column and V_c is kept outside the NOT.  V_c must stay outside: folding
+	 * it in as NOT (V_c AND p(c)) would select rows where V_c is false.  Only
+	 * a plain OpExpr qualifies; "c = ANY (array)" is left masked under NOT
+	 * because an empty array would flip the result.
+	 */
+	if (IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == NOT_EXPR)
+	{
+		Node	   *arg = linitial(((BoolExpr *) node)->args);
+		List	   *conds = NIL;
+		Node	   *newnode = NULL;
+
+		if (IsA(arg, OpExpr))
+		{
+			OpExpr	   *op = (OpExpr *) arg;
+
+			set_opfuncid(op);
+			newnode = unmask_operator_core(arg, op->opfuncid, op->args,
+										   ctx, &conds);
+		}
+		if (newnode != NULL)
+			return (Node *) make_andclause(
+				lappend(conds, (Node *) make_notclause((Expr *) newnode)));
+		/* otherwise fall through to ordinary masking */
+	}
+
+	/*
+	 * x IN (subselect), i.e. an ANY sublink: rewrite the testexpr comparison
+	 * onto the raw column and hoist V_c out, so the planner can still turn it
+	 * into a semijoin on the raw column.  V_c does not depend on the subselect
+	 * rows, so hoisting it changes nothing.  Only an OpExpr testexpr (what IN
+	 * and "= ANY (subselect)" produce) qualifies.
+	 */
+	if (IsA(node, SubLink) && ((SubLink *) node)->subLinkType == ANY_SUBLINK)
+	{
+		SubLink    *sl = (SubLink *) node;
+		List	   *conds = NIL;
+		Node	   *rawtest = NULL;
+
+		if (sl->testexpr != NULL && IsA(sl->testexpr, OpExpr))
+		{
+			OpExpr	   *op = (OpExpr *) sl->testexpr;
+
+			set_opfuncid(op);
+			rawtest = unmask_operator_core(sl->testexpr, op->opfuncid,
+										   op->args, ctx, &conds);
+		}
+		if (rawtest != NULL)
+		{
+			SubLink    *newsl = (SubLink *) copyObject(sl);
+
+			newsl->testexpr = rawtest;
+			newsl->subselect = datagrant_mutator(sl->subselect, ctx);
+			return (Node *) make_andclause(lappend(conds, (Node *) newsl));
+		}
+		/* otherwise fall through to ordinary masking */
 	}
 
 	if (IsA(node, OpExpr))
