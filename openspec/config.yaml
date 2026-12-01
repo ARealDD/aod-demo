@@ -1,0 +1,32 @@
+schema: spec-driven
+
+# Project context: shown to AI when creating artifacts.
+context: |
+  项目：面向 AI agent 的数据库内核，基于 PostgreSQL 二次开发。
+  本仓库：PostgreSQL 源码，工作分支 datagrant-demo，基线为 REL_18_6（PG 18.6）。
+  当前工作：在 PG 内核中实现 Oracle Deep Data Security 风格的 Data Grant（单元格级访问控制），暂不含身份模型。
+  - 系统表 pg_datagrant；登记函数 pg_create_data_grant / pg_create_data_filter / pg_drop_data_grant；表选项 data_grants_only。
+  - 主要实现：src/backend/rewrite/rewriteDataGrant.c（改写器）、src/backend/commands/datagrant.c（登记与读取）。
+  - 回归测试：src/test/regress/sql/datagrant.sql。
+  现有文档（在仓库外，路径相对于 aod/）：
+  - research/pg-demo/datagrant-rules.md：Data Grant 行为约束文档（规则编号 M/REG/EN/RD/FN/WR/WRD/NS/OPT/GAP，含决策记录）。
+  - research/pg-demo/datagrant-cell-design.md：设计与实现说明。
+  构建与运行（Windows，MSVC + meson）：
+  - 编译、安装并重启：C:/Users/zym/pg18dg/pg.sh rebuild；修改系统表后用 rebuild --initdb。
+  - 回归测试：在 C:/Users/zym/pg18dg/build 下运行 env.bat meson test --suite setup --suite regress。
+  - 连接：C:/Users/zym/pg18dg/pg.sh psql -d postgres。
+  约定：
+  - 与 Oracle 行为对齐时注明出处（Oracle 官方文档 URL）；Oracle 未说明的单元格级情况标为"扩展"。
+  - 新行为先用最小例子在实际构建上跑出结果，再确认、再写入规格。
+  - 优化不得改变查询结果。
+
+# Per-artifact rules
+rules:
+  proposal:
+    - 使用中文撰写，措辞平和、工程化
+  specs:
+    - 使用中文撰写；每条需求给出可验证的场景
+  design:
+    - 使用中文撰写；涉及 PG 源码时写出文件与行号
+  tasks:
+    - 每个任务包含对应的回归测试
