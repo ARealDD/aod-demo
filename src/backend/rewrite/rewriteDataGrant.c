@@ -170,6 +170,62 @@ static void no_privilege_error(DataGrantRteInfo *info, DataGrantOp op);
 
 
 /*
+ * The user whose data grants apply to a relation RTE: the RTE's checkAsUser
+ * (e.g. the owner of a view that is not security_invoker), else the current
+ * user.
+ */
+static Oid
+rte_check_user(Query *parsetree, RangeTblEntry *rte)
+{
+	Oid			user_id = GetUserId();
+
+	if (rte->perminfoindex != 0)
+	{
+		RTEPermissionInfo *perminfo =
+			getRTEPermissionInfo(parsetree->rteperminfos, rte);
+
+		if (OidIsValid(perminfo->checkAsUser))
+			user_id = perminfo->checkAsUser;
+	}
+	return user_id;
+}
+
+/*
+ * Fill in info for an RTE on which rel's data grants are enforced for
+ * user_id.  Predicates are renumbered to info->rt_index.
+ */
+static void
+init_enforced_info(DataGrantRteInfo *info, Relation rel, Oid user_id)
+{
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+
+	info->enforced = true;
+	info->relid = RelationGetRelid(rel);
+	info->relname = pstrdup(RelationGetRelationName(rel));
+	info->natts = tupdesc->natts;
+	info->tupdesc = CreateTupleDescCopy(tupdesc);
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		if (!TupleDescAttr(tupdesc, i)->attisdropped)
+			info->allcols = bms_add_member(info->allcols, i + 1);
+	}
+
+	info->kept = bms_copy(info->allcols);
+	info->entries = GetDataGrantsForUser(rel, user_id);
+	foreach_ptr(DataGrantEntry, e, info->entries)
+	{
+		if (e->qual)
+			ChangeVarNodes((Node *) e->qual, 1, info->rt_index, 0);
+		if (e->kind == DATAGRANT_KIND_FILTER)
+		{
+			info->kept = bms_intersect(info->kept, e->cols);
+			if (e->qual)
+				info->filterquals = lappend(info->filterquals, e->qual);
+		}
+	}
+}
+
+/*
  * ApplyDataGrants
  *		Apply data grants to the relation RTEs of one query level.
  *
@@ -220,20 +276,10 @@ ApplyDataGrants(Query *parsetree)
 			/* The result depends on the user: force re-rewrite on change */
 			parsetree->hasRowSecurity = true;
 
-			user_id = GetUserId();
-			if (rte->perminfoindex != 0)
-			{
-				RTEPermissionInfo *perminfo =
-					getRTEPermissionInfo(parsetree->rteperminfos, rte);
-
-				if (OidIsValid(perminfo->checkAsUser))
-					user_id = perminfo->checkAsUser;
-			}
+			user_id = rte_check_user(parsetree, rte);
 
 			if (DataGrantsEnforced(rel, user_id))
 			{
-				TupleDesc	tupdesc = RelationGetDescr(rel);
-
 				if (rt_index == parsetree->resultRelation &&
 					(parsetree->commandType == CMD_MERGE ||
 					 parsetree->onConflict != NULL))
@@ -244,31 +290,7 @@ ApplyDataGrants(Query *parsetree)
 									"MERGE" : "INSERT ... ON CONFLICT",
 									RelationGetRelationName(rel))));
 
-				info->enforced = true;
-				info->relid = RelationGetRelid(rel);
-				info->relname = pstrdup(RelationGetRelationName(rel));
-				info->natts = tupdesc->natts;
-				info->tupdesc = CreateTupleDescCopy(tupdesc);
-				for (int i = 0; i < tupdesc->natts; i++)
-				{
-					if (!TupleDescAttr(tupdesc, i)->attisdropped)
-						info->allcols = bms_add_member(info->allcols, i + 1);
-				}
-
-				info->kept = bms_copy(info->allcols);
-				info->entries = GetDataGrantsForUser(rel, user_id);
-				foreach_ptr(DataGrantEntry, e, info->entries)
-				{
-					if (e->qual)
-						ChangeVarNodes((Node *) e->qual, 1, rt_index, 0);
-					if (e->kind == DATAGRANT_KIND_FILTER)
-					{
-						info->kept = bms_intersect(info->kept, e->cols);
-						if (e->qual)
-							info->filterquals = lappend(info->filterquals,
-														e->qual);
-					}
-				}
+				init_enforced_info(info, rel, user_id);
 
 				any_masks |= get_op(info, DGOP_SELECT)->has_masks;
 
@@ -1318,4 +1340,316 @@ contains_is_column_authorized(Node *node, void *context)
 								 contains_is_column_authorized, context, 0);
 	return expression_tree_walker(node, contains_is_column_authorized,
 								  context);
+}
+
+
+/*
+ * OPT-5: conditions on pulled-up sub-queries.
+ *
+ * Through a view, a FROM sub-query or an inlinable CTE, the masking is done
+ * inside the sub-query and the outer condition references only its output
+ * column, so the rewriter cannot apply OPT-2.  Once the planner has pulled
+ * the sub-query up, the condition reads p(CASE WHEN V_c THEN c ELSE NULL
+ * END, ...) on the base table.  DataGrantUnmaskPulledUpQuals rewrites it as
+ * V_c AND p(c, ...), under the same rules as OPT-2 and OPT-4.
+ *
+ * Only a CASE that is exactly the masking of c under the data grants in
+ * force for its RTE qualifies; any other CASE is left alone.
+ */
+typedef struct
+{
+	Query	   *parse;
+	int			nrtes;
+	DataGrantRteInfo **infos;	/* indexed by rtindex, built on demand */
+	bool	   *probed;
+} pulled_up_context;
+
+static DataGrantRteInfo *
+pulled_up_info(pulled_up_context *ctx, int varno)
+{
+	RangeTblEntry *rte;
+	Relation	rel;
+
+	if (varno < 1 || varno > ctx->nrtes)
+		return NULL;
+	if (ctx->probed[varno])
+		return ctx->infos[varno];
+	ctx->probed[varno] = true;
+
+	rte = rt_fetch(varno, ctx->parse->rtable);
+	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION)
+		return NULL;
+
+	rel = table_open(rte->relid, NoLock);
+	if (RelationHasDataGrantsOnly(rel))
+	{
+		Oid			user_id = rte_check_user(ctx->parse, rte);
+
+		if (DataGrantsEnforced(rel, user_id))
+		{
+			DataGrantRteInfo *info = palloc0(sizeof(DataGrantRteInfo));
+
+			info->rte = rte;
+			info->rt_index = varno;
+			init_enforced_info(info, rel, user_id);
+			ctx->infos[varno] = info;
+		}
+	}
+	table_close(rel, NoLock);
+	return ctx->infos[varno];
+}
+
+/*
+ * If arg (possibly under RelabelType) is the masking of a partially readable
+ * column c, return c and set *cond to V_c; otherwise return NULL.
+ */
+static Var *
+pulled_up_masked_column(pulled_up_context *ctx, Node *arg, Node **cond)
+{
+	CaseExpr   *caseexpr;
+	CaseWhen   *when;
+	Var		   *var;
+	DataGrantRteInfo *info;
+	DataGrantOpInfo *sel;
+
+	while (arg && IsA(arg, RelabelType))
+		arg = (Node *) ((RelabelType *) arg)->arg;
+	if (arg == NULL || !IsA(arg, CaseExpr))
+		return NULL;
+	caseexpr = (CaseExpr *) arg;
+	if (caseexpr->arg != NULL || list_length(caseexpr->args) != 1 ||
+		caseexpr->defresult == NULL || !IsA(caseexpr->defresult, Const) ||
+		!((Const *) caseexpr->defresult)->constisnull)
+		return NULL;
+	when = linitial_node(CaseWhen, caseexpr->args);
+	if (when->result == NULL || !IsA(when->result, Var))
+		return NULL;
+	var = (Var *) when->result;
+	if (var->varlevelsup != 0 || var->varattno <= 0 ||
+		var->varreturningtype != VAR_RETURNING_DEFAULT)
+		return NULL;
+
+	info = pulled_up_info(ctx, var->varno);
+	if (info == NULL || var->varattno > info->natts)
+		return NULL;
+	sel = get_op(info, DGOP_SELECT);
+	if (sel->colnull[var->varattno] || sel->colcond[var->varattno] == NULL)
+		return NULL;
+	if (!equal(when->expr, prepare_cond(sel->colcond[var->varattno], var)))
+		return NULL;
+
+	*cond = (Node *) copyObject(when->expr);
+	return var;
+}
+
+/* arg with the masking CASE (under any RelabelType) replaced by var */
+static Node *
+replace_masked_column(Node *arg, Var *var)
+{
+	if (IsA(arg, RelabelType))
+	{
+		RelabelType *r = makeNode(RelabelType);
+
+		memcpy(r, arg, sizeof(RelabelType));
+		r->arg = (Expr *) replace_masked_column((Node *) ((RelabelType *) arg)->arg,
+												var);
+		return (Node *) r;
+	}
+	return (Node *) copyObject(var);
+}
+
+/*
+ * Counterpart of unmask_operator_core for a pulled-up condition: rebuild
+ * the strict, leakproof operator p on the raw column(s) and append each V_c
+ * to *conds.  The other arguments are already masked and are kept as they
+ * are.  Returns NULL if not applicable.
+ */
+static Node *
+pulled_up_operator(pulled_up_context *ctx, Node *node, Oid funcid,
+				   List *args, List **conds)
+{
+	List	   *newargs = NIL;
+	List	   *newconds = NIL;
+	bool		any = false;
+
+	if (!func_strict(funcid) || !get_func_leakproof(funcid))
+		return NULL;
+
+	foreach_ptr(Node, arg, args)
+	{
+		Node	   *cond = NULL;
+		Var		   *var = pulled_up_masked_column(ctx, arg, &cond);
+
+		if (var != NULL)
+		{
+			any = true;
+			newconds = list_append_unique(newconds, cond);
+			newargs = lappend(newargs, replace_masked_column(arg, var));
+		}
+		else
+			newargs = lappend(newargs, arg);
+	}
+	if (!any)
+		return NULL;
+
+	*conds = list_concat(*conds, newconds);
+	if (IsA(node, OpExpr))
+	{
+		OpExpr	   *op = makeNode(OpExpr);
+
+		memcpy(op, node, sizeof(OpExpr));
+		op->args = newargs;
+		return (Node *) op;
+	}
+	else
+	{
+		ScalarArrayOpExpr *op = makeNode(ScalarArrayOpExpr);
+
+		memcpy(op, node, sizeof(ScalarArrayOpExpr));
+		op->args = newargs;
+		return (Node *) op;
+	}
+}
+
+/*
+ * Rewrite a WHERE or JOIN ON condition, where only "is it true" matters.
+ * Same positions and forms as mutate_qual: below AND / OR, NOT over an
+ * operator (V_c stays outside the NOT), and the testexpr of an ANY sublink
+ * (V_c hoisted out of the sublink).
+ */
+static Node *
+pulled_up_qual(pulled_up_context *ctx, Node *node)
+{
+	List	   *conds = NIL;
+	Node	   *newnode = NULL;
+
+	if (node == NULL)
+		return NULL;
+
+	if (IsA(node, List))
+	{
+		List	   *result = NIL;
+
+		foreach_ptr(Node, item, (List *) node)
+			result = lappend(result, pulled_up_qual(ctx, item));
+		return (Node *) result;
+	}
+
+	if (IsA(node, BoolExpr))
+	{
+		BoolExpr   *b = (BoolExpr *) node;
+
+		if (b->boolop == NOT_EXPR)
+		{
+			Node	   *arg = linitial(b->args);
+
+			if (IsA(arg, OpExpr))
+			{
+				OpExpr	   *op = (OpExpr *) arg;
+
+				set_opfuncid(op);
+				newnode = pulled_up_operator(ctx, arg, op->opfuncid, op->args,
+											 &conds);
+			}
+			if (newnode == NULL)
+				return node;
+			return (Node *) make_andclause(
+				lappend(conds, (Node *) make_notclause((Expr *) newnode)));
+		}
+		else
+		{
+			List	   *args = NIL;
+
+			foreach_ptr(Node, arg, b->args)
+				args = lappend(args, pulled_up_qual(ctx, arg));
+			return (Node *) makeBoolExpr(b->boolop, args, b->location);
+		}
+	}
+
+	if (IsA(node, SubLink) && ((SubLink *) node)->subLinkType == ANY_SUBLINK)
+	{
+		SubLink    *sl = (SubLink *) node;
+		SubLink    *newsl;
+
+		if (sl->testexpr != NULL && IsA(sl->testexpr, OpExpr))
+		{
+			OpExpr	   *op = (OpExpr *) sl->testexpr;
+
+			set_opfuncid(op);
+			newnode = pulled_up_operator(ctx, sl->testexpr, op->opfuncid,
+										 op->args, &conds);
+		}
+		if (newnode == NULL)
+			return node;
+		newsl = makeNode(SubLink);
+		memcpy(newsl, sl, sizeof(SubLink));
+		newsl->testexpr = newnode;
+		return (Node *) make_andclause(lappend(conds, newsl));
+	}
+
+	if (IsA(node, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) node;
+
+		set_opfuncid(op);
+		newnode = pulled_up_operator(ctx, node, op->opfuncid, op->args, &conds);
+	}
+	else if (IsA(node, ScalarArrayOpExpr) && ((ScalarArrayOpExpr *) node)->useOr)
+	{
+		ScalarArrayOpExpr *op = (ScalarArrayOpExpr *) node;
+
+		set_sa_opfuncid(op);
+		newnode = pulled_up_operator(ctx, node, op->opfuncid, op->args, &conds);
+	}
+	if (newnode == NULL)
+		return node;
+	return (Node *) make_andclause(lappend(conds, newnode));
+}
+
+static void
+pulled_up_jointree(pulled_up_context *ctx, Node *jtnode)
+{
+	if (jtnode == NULL || IsA(jtnode, RangeTblRef))
+		return;
+	if (IsA(jtnode, FromExpr))
+	{
+		FromExpr   *f = (FromExpr *) jtnode;
+
+		foreach_ptr(Node, item, f->fromlist)
+			pulled_up_jointree(ctx, item);
+		f->quals = pulled_up_qual(ctx, f->quals);
+	}
+	else if (IsA(jtnode, JoinExpr))
+	{
+		JoinExpr   *j = (JoinExpr *) jtnode;
+
+		pulled_up_jointree(ctx, j->larg);
+		pulled_up_jointree(ctx, j->rarg);
+		j->quals = pulled_up_qual(ctx, j->quals);
+	}
+}
+
+/*
+ * DataGrantUnmaskPulledUpQuals
+ *		Apply OPT-5 to the jointree conditions of one query level.
+ *
+ * Called by subquery_planner after pull_up_subqueries, before the
+ * conditions are preprocessed.  The rewriter sets hasRowSecurity on every
+ * query level it masks, and pull-up propagates it to the parent, so other
+ * queries are skipped cheaply.
+ */
+void
+DataGrantUnmaskPulledUpQuals(Query *parse)
+{
+	pulled_up_context ctx;
+
+	if (!datagrant_unmask_quals || !parse->hasRowSecurity ||
+		parse->jointree == NULL)
+		return;
+
+	ctx.parse = parse;
+	ctx.nrtes = list_length(parse->rtable);
+	ctx.infos = palloc0(sizeof(DataGrantRteInfo *) * (ctx.nrtes + 1));
+	ctx.probed = palloc0(sizeof(bool) * (ctx.nrtes + 1));
+	pulled_up_jointree(&ctx, (Node *) parse->jointree);
 }

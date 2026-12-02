@@ -875,6 +875,11 @@ END $$;
 CREATE FUNCTION dg_echo(text) RETURNS text LANGUAGE plpgsql COST 0.0000001
   AS $$ BEGIN RAISE NOTICE 'echo saw %', $1; RETURN $1; END $$;
 CREATE INDEX dg_t_b_idx ON dg_t (b);
+-- a table without data grants, for a user-written CASE of the masking shape
+CREATE TABLE dg_plain (k int, v text);
+INSERT INTO dg_plain VALUES (1, 'b1'), (-1, 'b1'), (NULL, 'b1');
+CREATE INDEX dg_plain_v_idx ON dg_plain (v);
+GRANT SELECT ON dg_plain TO PUBLIC;
 SET ROLE regress_dg_user;
 -- covered: comparisons, IN, AND/OR nesting, joins, outer references
 SELECT dg_same($$SELECT id FROM dg_t WHERE b = 'b1'$$);
@@ -975,6 +980,79 @@ SELECT dg_same($$SELECT id FROM dg_t WHERE id = 5 OR NOT (b <> 'b1')$$);
  same: (1) | (5)
 (1 row)
 
+-- views, FROM sub-queries and inlined CTEs, once pulled up (OPT-5)
+SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b = 'b1'$$);
+  dg_same  
+-----------
+ same: (1)
+(1 row)
+
+SELECT dg_same($$SELECT id FROM dg_v_invoker WHERE b = 'b1'$$);
+  dg_same  
+-----------
+ same: (1)
+(1 row)
+
+SELECT dg_same($$WITH s AS (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1'$$);
+  dg_same  
+-----------
+ same: (1)
+(1 row)
+
+SELECT dg_same($$SELECT id FROM dg_v_invoker WHERE NOT (b <> 'b1')$$);
+  dg_same  
+-----------
+ same: (1)
+(1 row)
+
+SELECT dg_same($$SELECT id FROM dg_v_invoker WHERE id = 5 OR NOT (b <> 'b1')$$);
+     dg_same     
+-----------------
+ same: (1) | (5)
+(1 row)
+
+SELECT dg_same($$SELECT id FROM dg_v_invoker WHERE b = 'b1' OR c = 'c2'$$);
+     dg_same     
+-----------------
+ same: (1) | (2)
+(1 row)
+
+SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b IN (SELECT b FROM dg_u)$$);
+  dg_same  
+-----------
+ same: (1)
+(1 row)
+
+SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.id = 2 OR s.b IN (SELECT b FROM dg_u)$$);
+     dg_same     
+-----------------
+ same: (1) | (2)
+(1 row)
+
+SELECT dg_same($$SELECT u.b, v.id FROM dg_u u JOIN dg_v_invoker v ON v.b = u.b$$);
+        dg_same        
+-----------------------
+ same: (b1,1) | (b1,1)
+(1 row)
+
+SELECT dg_same($$SELECT u.b, v.id FROM dg_u u LEFT JOIN dg_v_invoker v ON v.b = u.b$$);
+                   dg_same                   
+---------------------------------------------
+ same: (,) | (b1,1) | (b1,1) | (b2,) | (zz,)
+(1 row)
+
+SELECT dg_same($$SELECT u.b, v.id FROM dg_u u LEFT JOIN dg_v_invoker v ON v.id = 1 WHERE v.b = 'b1' OR v.id IS NULL$$);
+                    dg_same                     
+------------------------------------------------
+ same: (,1) | (b1,1) | (b1,1) | (b2,1) | (zz,1)
+(1 row)
+
+SELECT dg_same($$SELECT t.id, v.id FROM dg_t t JOIN dg_v_invoker v ON t.b = v.b WHERE t.b = 'b1'$$);
+   dg_same   
+-------------
+ same: (1,1)
+(1 row)
+
 -- OPT-4 does not reach these; results still identical
 SELECT dg_same($$SELECT id FROM dg_t WHERE b IS NULL$$);
         dg_same        
@@ -1012,10 +1090,22 @@ SELECT dg_same($$SELECT id FROM dg_t WHERE (b = 'b2') IS NOT TRUE$$);
  same: (1) | (2) | (3) | (5) | (6)
 (1 row)
 
-SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b = 'b1'$$);
+SELECT dg_same($$WITH s AS MATERIALIZED (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1'$$);
   dg_same  
 -----------
  same: (1)
+(1 row)
+
+SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t LIMIT 100) s WHERE s.b = 'b1'$$);
+  dg_same  
+-----------
+ same: (1)
+(1 row)
+
+SELECT dg_same($$SELECT s.v FROM (SELECT CASE WHEN k > 0 THEN v END AS v FROM dg_plain) s WHERE s.v = 'b1'$$);
+  dg_same   
+------------
+ same: (b1)
 (1 row)
 
 -- the index on the raw column is used; the column condition stays a filter
@@ -1054,6 +1144,80 @@ EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b LIKE 'b1%';
  Seq Scan on dg_t
    Disabled: true
    Filter: (((x > 0) OR (y > 0)) AND (CASE WHEN (x > 0) THEN b ELSE NULL::text END ~~ 'b1%'::text))
+(3 rows)
+
+-- pulled-up view, FROM sub-query and CTE: the raw column's index is used (OPT-5)
+EXPLAIN (COSTS OFF) SELECT id FROM dg_v_invoker WHERE b = 'b1';
+                  QUERY PLAN                  
+----------------------------------------------
+ Index Scan using dg_t_b_idx on dg_t
+   Index Cond: (b = 'b1'::text)
+   Filter: ((x > 0) AND ((x > 0) OR (y > 0)))
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b = 'b1';
+                  QUERY PLAN                  
+----------------------------------------------
+ Index Scan using dg_t_b_idx on dg_t
+   Index Cond: (b = 'b1'::text)
+   Filter: ((x > 0) AND ((x > 0) OR (y > 0)))
+(3 rows)
+
+EXPLAIN (COSTS OFF) WITH s AS (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1';
+                  QUERY PLAN                  
+----------------------------------------------
+ Index Scan using dg_t_b_idx on dg_t
+   Index Cond: (b = 'b1'::text)
+   Filter: ((x > 0) AND ((x > 0) OR (y > 0)))
+(3 rows)
+
+EXPLAIN (COSTS OFF) SELECT id FROM dg_v_invoker WHERE NOT (b <> 'b1');
+                  QUERY PLAN                  
+----------------------------------------------
+ Index Scan using dg_t_b_idx on dg_t
+   Index Cond: (b = 'b1'::text)
+   Filter: ((x > 0) AND ((x > 0) OR (y > 0)))
+(3 rows)
+
+SET datagrant_unmask_quals = off;
+EXPLAIN (COSTS OFF) SELECT id FROM dg_v_invoker WHERE b = 'b1';
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
+ Seq Scan on dg_t
+   Disabled: true
+   Filter: (((x > 0) OR (y > 0)) AND (CASE WHEN (x > 0) THEN b ELSE NULL::text END = 'b1'::text))
+(3 rows)
+
+SET datagrant_unmask_quals = on;
+-- not pulled up, or not a masking: no rewrite
+EXPLAIN (COSTS OFF) WITH s AS MATERIALIZED (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1';
+               QUERY PLAN               
+----------------------------------------
+ CTE Scan on s
+   Filter: (b = 'b1'::text)
+   CTE s
+     ->  Seq Scan on dg_t
+           Disabled: true
+           Filter: ((x > 0) OR (y > 0))
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT s.id FROM (SELECT * FROM dg_t LIMIT 100) s WHERE s.b = 'b1';
+                 QUERY PLAN                 
+--------------------------------------------
+ Subquery Scan on s
+   Filter: (s.b = 'b1'::text)
+   ->  Limit
+         ->  Seq Scan on dg_t
+               Disabled: true
+               Filter: ((x > 0) OR (y > 0))
+(6 rows)
+
+EXPLAIN (COSTS OFF) SELECT s.v FROM (SELECT CASE WHEN k > 0 THEN v END AS v FROM dg_plain) s WHERE s.v = 'b1';
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Seq Scan on dg_plain
+   Disabled: true
+   Filter: (CASE WHEN (k > 0) THEN v ELSE NULL::text END = 'b1'::text)
 (3 rows)
 
 RESET enable_seqscan;
@@ -1101,6 +1265,7 @@ ROLLBACK;
 RESET datagrant_unmask_quals;
 RESET ROLE;
 DROP INDEX dg_t_b_idx;
+DROP TABLE dg_plain;
 DROP FUNCTION dg_same(text), dg_echo(text);
 -- Grants are not tracked in pg_depend: a predicate on a dropped column
 -- fails when used

@@ -16,5 +16,6 @@
 extern PGDLLIMPORT bool datagrant_unmask_quals;
 
 extern void ApplyDataGrants(Query *parsetree);
+extern void DataGrantUnmaskPulledUpQuals(Query *parse);
 
 #endif							/* REWRITEDATAGRANT_H */

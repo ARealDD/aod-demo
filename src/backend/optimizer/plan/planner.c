@@ -57,6 +57,7 @@
 #include "parser/parse_relation.h"
 #include "parser/parsetree.h"
 #include "partitioning/partdesc.h"
+#include "rewrite/rewriteDataGrant.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/acl.h"
 #include "utils/backend_status.h"
@@ -781,6 +782,12 @@ subquery_planner(PlannerGlobal *glob, Query *parse, PlannerInfo *parent_root,
 	 */
 	if (parse->setOperations)
 		flatten_simple_union_all(root);
+
+	/*
+	 * Data grants: conditions on masked output columns of the sub-queries
+	 * just pulled up can now be rewritten onto the raw columns.
+	 */
+	DataGrantUnmaskPulledUpQuals(parse);
 
 	/*
 	 * Survey the rangetable to see what kinds of entries are present.  We can

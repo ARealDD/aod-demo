@@ -347,6 +347,11 @@ END $$;
 CREATE FUNCTION dg_echo(text) RETURNS text LANGUAGE plpgsql COST 0.0000001
   AS $$ BEGIN RAISE NOTICE 'echo saw %', $1; RETURN $1; END $$;
 CREATE INDEX dg_t_b_idx ON dg_t (b);
+-- a table without data grants, for a user-written CASE of the masking shape
+CREATE TABLE dg_plain (k int, v text);
+INSERT INTO dg_plain VALUES (1, 'b1'), (-1, 'b1'), (NULL, 'b1');
+CREATE INDEX dg_plain_v_idx ON dg_plain (v);
+GRANT SELECT ON dg_plain TO PUBLIC;
 SET ROLE regress_dg_user;
 -- covered: comparisons, IN, AND/OR nesting, joins, outer references
 SELECT dg_same($$SELECT id FROM dg_t WHERE b = 'b1'$$);
@@ -367,6 +372,19 @@ SELECT dg_same($$SELECT id FROM dg_t t WHERE b IN (SELECT u.b FROM dg_u u WHERE 
 -- NOT over a strict, leakproof operator: rewritten onto the raw column (OPT-4)
 SELECT dg_same($$SELECT id FROM dg_t WHERE NOT (b <> 'b1')$$);
 SELECT dg_same($$SELECT id FROM dg_t WHERE id = 5 OR NOT (b <> 'b1')$$);
+-- views, FROM sub-queries and inlined CTEs, once pulled up (OPT-5)
+SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b = 'b1'$$);
+SELECT dg_same($$SELECT id FROM dg_v_invoker WHERE b = 'b1'$$);
+SELECT dg_same($$WITH s AS (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1'$$);
+SELECT dg_same($$SELECT id FROM dg_v_invoker WHERE NOT (b <> 'b1')$$);
+SELECT dg_same($$SELECT id FROM dg_v_invoker WHERE id = 5 OR NOT (b <> 'b1')$$);
+SELECT dg_same($$SELECT id FROM dg_v_invoker WHERE b = 'b1' OR c = 'c2'$$);
+SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b IN (SELECT b FROM dg_u)$$);
+SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.id = 2 OR s.b IN (SELECT b FROM dg_u)$$);
+SELECT dg_same($$SELECT u.b, v.id FROM dg_u u JOIN dg_v_invoker v ON v.b = u.b$$);
+SELECT dg_same($$SELECT u.b, v.id FROM dg_u u LEFT JOIN dg_v_invoker v ON v.b = u.b$$);
+SELECT dg_same($$SELECT u.b, v.id FROM dg_u u LEFT JOIN dg_v_invoker v ON v.id = 1 WHERE v.b = 'b1' OR v.id IS NULL$$);
+SELECT dg_same($$SELECT t.id, v.id FROM dg_t t JOIN dg_v_invoker v ON t.b = v.b WHERE t.b = 'b1'$$);
 -- OPT-4 does not reach these; results still identical
 SELECT dg_same($$SELECT id FROM dg_t WHERE b IS NULL$$);
 SELECT dg_same($$SELECT id FROM dg_t WHERE b <> ALL ('{b1}')$$);
@@ -374,7 +392,9 @@ SELECT dg_same($$SELECT id FROM dg_t WHERE b <> ALL (SELECT b FROM dg_u)$$);
 SELECT dg_same($$SELECT id FROM dg_t WHERE coalesce(b, 'z') = 'z'$$);
 SELECT dg_same($$SELECT id FROM dg_t WHERE b LIKE 'b%'$$);
 SELECT dg_same($$SELECT id FROM dg_t WHERE (b = 'b2') IS NOT TRUE$$);
-SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b = 'b1'$$);
+SELECT dg_same($$WITH s AS MATERIALIZED (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1'$$);
+SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t LIMIT 100) s WHERE s.b = 'b1'$$);
+SELECT dg_same($$SELECT s.v FROM (SELECT CASE WHEN k > 0 THEN v END AS v FROM dg_plain) s WHERE s.v = 'b1'$$);
 -- the index on the raw column is used; the column condition stays a filter
 SET enable_seqscan = off;
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b = 'b1';
@@ -385,6 +405,18 @@ SET datagrant_unmask_quals = on;
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE NOT (b <> 'b1');
 -- LIKE is not leakproof: no rewrite
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b LIKE 'b1%';
+-- pulled-up view, FROM sub-query and CTE: the raw column's index is used (OPT-5)
+EXPLAIN (COSTS OFF) SELECT id FROM dg_v_invoker WHERE b = 'b1';
+EXPLAIN (COSTS OFF) SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b = 'b1';
+EXPLAIN (COSTS OFF) WITH s AS (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1';
+EXPLAIN (COSTS OFF) SELECT id FROM dg_v_invoker WHERE NOT (b <> 'b1');
+SET datagrant_unmask_quals = off;
+EXPLAIN (COSTS OFF) SELECT id FROM dg_v_invoker WHERE b = 'b1';
+SET datagrant_unmask_quals = on;
+-- not pulled up, or not a masking: no rewrite
+EXPLAIN (COSTS OFF) WITH s AS MATERIALIZED (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1';
+EXPLAIN (COSTS OFF) SELECT s.id FROM (SELECT * FROM dg_t LIMIT 100) s WHERE s.b = 'b1';
+EXPLAIN (COSTS OFF) SELECT s.v FROM (SELECT CASE WHEN k > 0 THEN v END AS v FROM dg_plain) s WHERE s.v = 'b1';
 RESET enable_seqscan;
 -- IN (subquery): the semijoin condition is on the raw column (OPT-4)
 SET enable_nestloop = off;
@@ -403,6 +435,7 @@ ROLLBACK;
 RESET datagrant_unmask_quals;
 RESET ROLE;
 DROP INDEX dg_t_b_idx;
+DROP TABLE dg_plain;
 DROP FUNCTION dg_same(text), dg_echo(text);
 
 -- Grants are not tracked in pg_depend: a predicate on a dropped column
