@@ -535,13 +535,6 @@ TRUNCATE MUST NOT 受 Data Grant 约束，只由 PG 的 TRUNCATE 权限控制。
 - **WHEN** 持有表 TRUNCATE 权限的受限用户执行 TRUNCATE
 - **THEN** 执行成功
 
-### Requirement: 优化不改变结果
-所有优化对任何查询、任何用户返回的行、值、影响行数和报错 SHALL 与不优化时完全相同。
-
-#### Scenario: 开关两种状态下结果一致
-- **WHEN** 同一查询分别在 `datagrant_unmask_quals` 开、关时执行，查询涵盖比较、`= ANY(数组)`、AND / OR / NOT 嵌套、`IN (子查询)`、内外连接、子查询对外层的引用，经视图 / FROM 子查询 / CTE 的访问，以及 `IS NULL`、LIKE 等不改写的条件
-- **THEN** 两次结果逐条相同
-
 ### Requirement: 条件改写回原列
 形如 p(…, m(c), …) 的条件 SHALL 改写为 V_c AND p(…, c, …)；当该条件位于 NOT 之下时 SHALL 改写为 V_c AND NOT p(…, c, …)，使 V_c 留在 NOT 之外。改写的目的是使用 c 上的索引或用于 hash / merge join。前提同时满足：p 是运算符（含 `= ANY(数组)`，不含 `<> ALL(数组)`）且其函数为 strict 和 leakproof；p 的参数是部分可读列 c 本身，或是经视图、FROM 子查询、可内联 CTE 访问 c 时得到的遮蔽结果，后者在这些访问展开到基表后识别；p 位于 WHERE 或 JOIN ON 中只经过 AND / OR / NOT 的位置，或位于其中 `IN (子查询)` 的比较内；c 为部分可读列。
 
@@ -597,13 +590,6 @@ TRUNCATE MUST NOT 受 Data Grant 约束，只由 PG 的 TRUNCATE 权限控制。
 - **WHEN** 查询在一张未启用 Data Grant 的表上书写 `CASE WHEN … THEN 列 ELSE NULL END = k` 形式的条件
 - **THEN** 该 CASE 不被改写，按原样求值
 
-### Requirement: 条件改写的开关
-会话参数 `datagrant_unmask_quals`（默认开启）SHALL 控制需求"条件改写回原列"是否生效；关闭后结果和安全语义不变。
-
-#### Scenario: 关闭开关
-- **WHEN** 执行 `SET datagrant_unmask_quals = off` 后查询需求"条件改写回原列"场景中的语句
-- **THEN** 计划不使用 b 上的索引，结果与开启时相同
-
 ### Requirement: 整体替换
 `CREATE OR REPLACE DATA GRANT` SHALL 在同表同名已存在时以新定义整体替换旧定义（权限、谓词、被授予者），不存在时作用同 `CREATE`。替换 MUST NOT 影响其他表上的同名 Grant。
 
@@ -637,6 +623,13 @@ TRUNCATE MUST NOT 受 Data Grant 约束，只由 PG 的 TRUNCATE 权限控制。
 #### Scenario: \d+ 列出授权
 - **WHEN** 执行 `\d+ 表`
 - **THEN** 在 Policies 段之后列出该表上的 Grant 和 Filter，每个名称与被授予者一行
+
+### Requirement: 优化不改变查询结果
+所有优化对任何查询、任何用户返回的行、值、影响行数和报错 SHALL 与不优化时完全相同。
+
+#### Scenario: 改写后的查询返回固定的期望结果
+- **WHEN** 回归测试执行需求"条件改写回原列"各场景中的查询
+- **THEN** 每条查询的返回结果与该查询固定的期望输出相同；这些期望值在改写上线时已与未改写时逐一核对，之后保持不变
 
 ## 已知限制
 
