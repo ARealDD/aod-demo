@@ -12,9 +12,6 @@
 
 #include "nodes/parsenodes.h"
 
-/* GUC: rewrite strict leakproof quals on masked columns onto raw columns */
-extern PGDLLIMPORT bool datagrant_unmask_quals;
-
 extern void ApplyDataGrants(Query *parsetree);
 extern void DataGrantUnmaskPulledUpQuals(Query *parse);
 

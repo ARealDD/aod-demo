@@ -348,24 +348,8 @@ DROP VIEW dg_wv;
 --
 -- Optimization (OPT): strict, leakproof conditions on partially readable
 -- columns are rewritten onto the raw column, so indexes can be used.
--- Results must be identical with the optimization on and off (OPT-1).
---
-CREATE FUNCTION dg_same(q text) RETURNS text LANGUAGE plpgsql AS $$
-DECLARE
-  on_res text;
-  off_res text;
-  sql text := format('SELECT string_agg(x::text, %L ORDER BY x::text) FROM (%s) x', ' | ', q);
-BEGIN
-  PERFORM set_config('datagrant_unmask_quals', 'on', true);
-  EXECUTE sql INTO on_res;
-  PERFORM set_config('datagrant_unmask_quals', 'off', true);
-  EXECUTE sql INTO off_res;
-  PERFORM set_config('datagrant_unmask_quals', 'on', true);
-  IF on_res IS NOT DISTINCT FROM off_res THEN
-    RETURN 'same: ' || coalesce(on_res, '<no rows>');
-  END IF;
-  RETURN 'DIFFERENT: on=' || coalesce(on_res, '<no rows>') || ' off=' || coalesce(off_res, '<no rows>');
-END $$;
+-- The optimization must not change results: each query below is checked
+-- against its fixed expected output (OPT-1).
 CREATE FUNCTION dg_echo(text) RETURNS text LANGUAGE plpgsql COST 0.0000001
   AS $$ BEGIN RAISE NOTICE 'echo saw %', $1; RETURN $1; END $$;
 CREATE INDEX dg_t_b_idx ON dg_t (b);
@@ -376,53 +360,50 @@ CREATE INDEX dg_plain_v_idx ON dg_plain (v);
 GRANT SELECT ON dg_plain TO PUBLIC;
 SET ROLE regress_dg_user;
 -- covered: comparisons, IN, AND/OR nesting, joins, outer references
-SELECT dg_same($$SELECT id FROM dg_t WHERE b = 'b1'$$);
-SELECT dg_same($$SELECT id FROM dg_t WHERE b = 'b2'$$);
-SELECT dg_same($$SELECT id FROM dg_t WHERE b <> 'b1'$$);
-SELECT dg_same($$SELECT id FROM dg_t WHERE b IN ('b1', 'b2', 'b3')$$);
-SELECT dg_same($$SELECT id FROM dg_t WHERE b > 'b1' OR c = 'c2'$$);
-SELECT dg_same($$SELECT id FROM dg_t WHERE (b = 'b1' OR id = 2) AND c IS NULL$$);
-SELECT dg_same($$SELECT u.b, t.id FROM dg_u u JOIN dg_t t ON t.b = u.b$$);
-SELECT dg_same($$SELECT u.b, t.id FROM dg_u u LEFT JOIN dg_t t ON t.b = u.b$$);
-SELECT dg_same($$SELECT u.b, t.id FROM dg_u u LEFT JOIN dg_t t ON t.b = u.b WHERE t.c = 'c3' OR t.id IS NULL$$);
-SELECT dg_same($$SELECT u.b FROM dg_u u WHERE EXISTS (SELECT 1 FROM dg_t t WHERE t.b = u.b)$$);
-SELECT dg_same($$SELECT t1.id, t2.id FROM dg_t t1 JOIN dg_t t2 ON t1.b = t2.c$$);
-SELECT dg_same($$SELECT * FROM dg_t JOIN dg_u USING (b)$$);
+SELECT id FROM dg_t WHERE b = 'b1';
+SELECT id FROM dg_t WHERE b = 'b2';
+SELECT id FROM dg_t WHERE b <> 'b1';
+SELECT id FROM dg_t WHERE b IN ('b1', 'b2', 'b3');
+SELECT id FROM dg_t WHERE b > 'b1' OR c = 'c2';
+SELECT id FROM dg_t WHERE (b = 'b1' OR id = 2) AND c IS NULL;
+SELECT u.b, t.id FROM dg_u u JOIN dg_t t ON t.b = u.b;
+SELECT u.b, t.id FROM dg_u u LEFT JOIN dg_t t ON t.b = u.b;
+SELECT u.b, t.id FROM dg_u u LEFT JOIN dg_t t ON t.b = u.b WHERE t.c = 'c3' OR t.id IS NULL;
+SELECT u.b FROM dg_u u WHERE EXISTS (SELECT 1 FROM dg_t t WHERE t.b = u.b);
+SELECT t1.id, t2.id FROM dg_t t1 JOIN dg_t t2 ON t1.b = t2.c;
+SELECT * FROM dg_t JOIN dg_u USING (b);
 -- IN (subquery): rewritten onto the raw column (OPT-4)
-SELECT dg_same($$SELECT id FROM dg_t WHERE b IN (SELECT b FROM dg_u)$$);
-SELECT dg_same($$SELECT id FROM dg_t t WHERE b IN (SELECT u.b FROM dg_u u WHERE u.b <> t.a)$$);
+SELECT id FROM dg_t WHERE b IN (SELECT b FROM dg_u);
+SELECT id FROM dg_t t WHERE b IN (SELECT u.b FROM dg_u u WHERE u.b <> t.a);
 -- NOT over a strict, leakproof operator: rewritten onto the raw column (OPT-4)
-SELECT dg_same($$SELECT id FROM dg_t WHERE NOT (b <> 'b1')$$);
-SELECT dg_same($$SELECT id FROM dg_t WHERE id = 5 OR NOT (b <> 'b1')$$);
+SELECT id FROM dg_t WHERE NOT (b <> 'b1');
+SELECT id FROM dg_t WHERE id = 5 OR NOT (b <> 'b1');
 -- views, FROM sub-queries and inlined CTEs, once pulled up (OPT-5)
-SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b = 'b1'$$);
-SELECT dg_same($$SELECT id FROM dg_v_invoker WHERE b = 'b1'$$);
-SELECT dg_same($$WITH s AS (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1'$$);
-SELECT dg_same($$SELECT id FROM dg_v_invoker WHERE NOT (b <> 'b1')$$);
-SELECT dg_same($$SELECT id FROM dg_v_invoker WHERE id = 5 OR NOT (b <> 'b1')$$);
-SELECT dg_same($$SELECT id FROM dg_v_invoker WHERE b = 'b1' OR c = 'c2'$$);
-SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b IN (SELECT b FROM dg_u)$$);
-SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.id = 2 OR s.b IN (SELECT b FROM dg_u)$$);
-SELECT dg_same($$SELECT u.b, v.id FROM dg_u u JOIN dg_v_invoker v ON v.b = u.b$$);
-SELECT dg_same($$SELECT u.b, v.id FROM dg_u u LEFT JOIN dg_v_invoker v ON v.b = u.b$$);
-SELECT dg_same($$SELECT u.b, v.id FROM dg_u u LEFT JOIN dg_v_invoker v ON v.id = 1 WHERE v.b = 'b1' OR v.id IS NULL$$);
-SELECT dg_same($$SELECT t.id, v.id FROM dg_t t JOIN dg_v_invoker v ON t.b = v.b WHERE t.b = 'b1'$$);
+SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b = 'b1';
+SELECT id FROM dg_v_invoker WHERE b = 'b1';
+WITH s AS (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1';
+SELECT id FROM dg_v_invoker WHERE NOT (b <> 'b1');
+SELECT id FROM dg_v_invoker WHERE id = 5 OR NOT (b <> 'b1');
+SELECT id FROM dg_v_invoker WHERE b = 'b1' OR c = 'c2';
+SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b IN (SELECT b FROM dg_u);
+SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.id = 2 OR s.b IN (SELECT b FROM dg_u);
+SELECT u.b, v.id FROM dg_u u JOIN dg_v_invoker v ON v.b = u.b;
+SELECT u.b, v.id FROM dg_u u LEFT JOIN dg_v_invoker v ON v.b = u.b;
+SELECT u.b, v.id FROM dg_u u LEFT JOIN dg_v_invoker v ON v.id = 1 WHERE v.b = 'b1' OR v.id IS NULL;
+SELECT t.id, v.id FROM dg_t t JOIN dg_v_invoker v ON t.b = v.b WHERE t.b = 'b1';
 -- OPT-4 does not reach these; results still identical
-SELECT dg_same($$SELECT id FROM dg_t WHERE b IS NULL$$);
-SELECT dg_same($$SELECT id FROM dg_t WHERE b <> ALL ('{b1}')$$);
-SELECT dg_same($$SELECT id FROM dg_t WHERE b <> ALL (SELECT b FROM dg_u)$$);
-SELECT dg_same($$SELECT id FROM dg_t WHERE coalesce(b, 'z') = 'z'$$);
-SELECT dg_same($$SELECT id FROM dg_t WHERE b LIKE 'b%'$$);
-SELECT dg_same($$SELECT id FROM dg_t WHERE (b = 'b2') IS NOT TRUE$$);
-SELECT dg_same($$WITH s AS MATERIALIZED (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1'$$);
-SELECT dg_same($$SELECT s.id FROM (SELECT * FROM dg_t LIMIT 100) s WHERE s.b = 'b1'$$);
-SELECT dg_same($$SELECT s.v FROM (SELECT CASE WHEN k > 0 THEN v END AS v FROM dg_plain) s WHERE s.v = 'b1'$$);
+SELECT id FROM dg_t WHERE b IS NULL;
+SELECT id FROM dg_t WHERE b <> ALL ('{b1}');
+SELECT id FROM dg_t WHERE b <> ALL (SELECT b FROM dg_u);
+SELECT id FROM dg_t WHERE coalesce(b, 'z') = 'z';
+SELECT id FROM dg_t WHERE b LIKE 'b%';
+SELECT id FROM dg_t WHERE (b = 'b2') IS NOT TRUE;
+WITH s AS MATERIALIZED (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1';
+SELECT s.id FROM (SELECT * FROM dg_t LIMIT 100) s WHERE s.b = 'b1';
+SELECT s.v FROM (SELECT CASE WHEN k > 0 THEN v END AS v FROM dg_plain) s WHERE s.v = 'b1';
 -- the index on the raw column is used; the column condition stays a filter
 SET enable_seqscan = off;
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b = 'b1';
-SET datagrant_unmask_quals = off;
-EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b = 'b1';
-SET datagrant_unmask_quals = on;
 -- NOT over a strict, leakproof operator: the raw column's index is used (OPT-4)
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE NOT (b <> 'b1');
 -- LIKE is not leakproof: no rewrite
@@ -432,9 +413,6 @@ EXPLAIN (COSTS OFF) SELECT id FROM dg_v_invoker WHERE b = 'b1';
 EXPLAIN (COSTS OFF) SELECT s.id FROM (SELECT * FROM dg_t) s WHERE s.b = 'b1';
 EXPLAIN (COSTS OFF) WITH s AS (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1';
 EXPLAIN (COSTS OFF) SELECT id FROM dg_v_invoker WHERE NOT (b <> 'b1');
-SET datagrant_unmask_quals = off;
-EXPLAIN (COSTS OFF) SELECT id FROM dg_v_invoker WHERE b = 'b1';
-SET datagrant_unmask_quals = on;
 -- not pulled up, or not a masking: no rewrite
 EXPLAIN (COSTS OFF) WITH s AS MATERIALIZED (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1';
 EXPLAIN (COSTS OFF) SELECT s.id FROM (SELECT * FROM dg_t LIMIT 100) s WHERE s.b = 'b1';
@@ -450,15 +428,10 @@ SELECT id FROM dg_t WHERE b = dg_echo(c) ORDER BY id;
 BEGIN;
 UPDATE dg_w SET c2 = 0 WHERE c1 > 0 RETURNING id;
 ROLLBACK;
-SET datagrant_unmask_quals = off;
-BEGIN;
-UPDATE dg_w SET c2 = 0 WHERE c1 > 0 RETURNING id;
-ROLLBACK;
-RESET datagrant_unmask_quals;
 RESET ROLE;
 DROP INDEX dg_t_b_idx;
 DROP TABLE dg_plain;
-DROP FUNCTION dg_same(text), dg_echo(text);
+DROP FUNCTION dg_echo(text);
 
 -- Grants are tracked in pg_depend and pg_shdepend: dropping a column of the
 -- predicate or of a column list, or a function of the predicate, is blocked

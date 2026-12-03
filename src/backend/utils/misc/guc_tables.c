@@ -1038,16 +1038,6 @@ struct config_bool ConfigureNamesBool[] =
 		NULL, NULL, NULL
 	},
 	{
-		{"datagrant_unmask_quals", PGC_USERSET, QUERY_TUNING_OTHER,
-			gettext_noop("Rewrites strict, leakproof conditions on columns masked by data grants back onto the raw columns, so that indexes can be used."),
-			gettext_noop("This is a temporary switch of the data grants demo; it never changes query results."),
-			GUC_NOT_IN_SAMPLE | GUC_EXPLAIN
-		},
-		&datagrant_unmask_quals,
-		true,
-		NULL, NULL, NULL
-	},
-	{
 		{"enable_distinct_reordering", PGC_USERSET, QUERY_TUNING_METHOD,
 			gettext_noop("Enables reordering of DISTINCT keys."),
 			NULL,

@@ -73,7 +73,6 @@
 
 
 /* GUC */
-bool		datagrant_unmask_quals = true;
 
 typedef enum DataGrantOp
 {
@@ -1104,8 +1103,7 @@ mutate_qual(Node *node, datagrant_mutator_context *ctx)
 {
 	if (node == NULL)
 		return NULL;
-	if (!datagrant_unmask_quals ||
-		(ctx->mode != DGM_READ && ctx->mode != DGM_WHERE_WRITE))
+	if (ctx->mode != DGM_READ && ctx->mode != DGM_WHERE_WRITE)
 		return datagrant_mutator(node, ctx);
 
 	if (IsA(node, List))
@@ -1643,8 +1641,7 @@ DataGrantUnmaskPulledUpQuals(Query *parse)
 {
 	pulled_up_context ctx;
 
-	if (!datagrant_unmask_quals || !parse->hasRowSecurity ||
-		parse->jointree == NULL)
+	if (!parse->hasRowSecurity || parse->jointree == NULL)
 		return;
 
 	ctx.parse = parse;
