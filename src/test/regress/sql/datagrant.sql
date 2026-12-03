@@ -433,6 +433,155 @@ DROP INDEX dg_t_b_idx;
 DROP TABLE dg_plain;
 DROP FUNCTION dg_echo(text);
 
+-- New columns: an except list covers them (expanded at use time), an
+-- explicit column list does not
+CREATE TABLE dg_cov (id int, k int);
+INSERT INTO dg_cov VALUES (1, 1), (2, 2);
+GRANT SELECT ON dg_cov TO PUBLIC;
+CREATE DATA GRANT cov_except AS SELECT (ALL COLUMNS EXCEPT k)
+  ON dg_cov WHERE (id > 0) TO regress_dg_user;
+CREATE DATA GRANT cov_list AS SELECT (id) ON dg_cov WHERE (id > 0) TO regress_dg_mgr;
+ALTER TABLE dg_cov ADD COLUMN note text;
+UPDATE dg_cov SET note = 'n' || id;
+ALTER TABLE dg_cov SET (data_grants_only = on);
+SET ROLE regress_dg_user;
+SELECT * FROM dg_cov ORDER BY id;
+SET ROLE regress_dg_mgr;
+SELECT * FROM dg_cov ORDER BY id;
+RESET ROLE;
+DROP TABLE dg_cov;
+
+-- Filters: an empty keep list hides every column; a Filter alone grants no
+-- rows; a Grant and a Filter cannot share a name on one table
+CREATE TABLE dg_f2 (id int, a text);
+INSERT INTO dg_f2 VALUES (1, 'a1'), (2, 'a2');
+GRANT SELECT ON dg_f2 TO PUBLIC;
+CREATE DATA GRANT FILTER f2_none AS SELECT () ON dg_f2 TO regress_dg_user;
+CREATE DATA GRANT FILTER f2_only AS SELECT ON dg_f2 WHERE (id = 1) TO regress_dg_none;
+ALTER TABLE dg_f2 SET (data_grants_only = on);
+SET ROLE regress_dg_user;
+SELECT * FROM dg_f2 ORDER BY id;
+SET ROLE regress_dg_none;
+SELECT * FROM dg_f2;
+RESET ROLE;
+CREATE DATA GRANT f2_none AS SELECT ON dg_f2 TO regress_dg_user;
+CREATE DATA GRANT FILTER f2_none AS SELECT ON dg_f2 TO regress_dg_user;
+DROP TABLE dg_f2;
+
+-- Data grants do not replace the ordinary table privileges
+CREATE TABLE dg_priv (id int);
+INSERT INTO dg_priv VALUES (1);
+CREATE DATA GRANT priv_g AS SELECT (id) ON dg_priv TO regress_dg_user;
+ALTER TABLE dg_priv SET (data_grants_only = on);
+SET ROLE regress_dg_user;
+SELECT * FROM dg_priv;
+RESET ROLE;
+DROP TABLE dg_priv;
+
+-- Data grants combine with row-level security: both conditions apply
+CREATE TABLE dg_rls (id int, k int, v text);
+INSERT INTO dg_rls VALUES (1, 1, 'v1'), (2, 1, 'v2'), (3, 2, 'v3');
+GRANT SELECT ON dg_rls TO PUBLIC;
+CREATE DATA GRANT rls_g AS SELECT (id, v) ON dg_rls WHERE (k > 0) TO regress_dg_user;
+ALTER TABLE dg_rls ENABLE ROW LEVEL SECURITY;
+CREATE POLICY rls_p ON dg_rls FOR SELECT USING (id <> 2);
+ALTER TABLE dg_rls SET (data_grants_only = on);
+SET ROLE regress_dg_user;
+SELECT * FROM dg_rls ORDER BY id;
+RESET ROLE;
+DROP TABLE dg_rls;
+
+-- A locking read needs only the SELECT data grant (the ordinary UPDATE
+-- privilege is still required by the grammar); system columns are not masked
+CREATE TABLE dg_lk (id int PRIMARY KEY, k int, v text);
+INSERT INTO dg_lk VALUES (1, 1, 'v1'), (2, 2, 'v2');
+GRANT SELECT, UPDATE, TRUNCATE ON dg_lk TO PUBLIC;
+CREATE DATA GRANT lk_g AS SELECT (id, v) ON dg_lk WHERE (k = 1) TO regress_dg_user;
+ALTER TABLE dg_lk SET (data_grants_only = on);
+SET ROLE regress_dg_user;
+SELECT id, v, ctid IS NOT NULL AS has_ctid FROM dg_lk ORDER BY id FOR UPDATE;
+-- TRUNCATE is controlled by the table privilege only
+TRUNCATE dg_lk;
+SELECT count(*) FROM dg_lk;
+RESET ROLE;
+DROP TABLE dg_lk;
+
+-- A BEFORE trigger moving the new row out of the grant is caught by the
+-- post-check, and the statement leaves the data unchanged
+CREATE TABLE dg_trig (id int, b text);
+INSERT INTO dg_trig VALUES (1, 'b1'), (2, 'b2');
+GRANT SELECT, UPDATE ON dg_trig TO PUBLIC;
+CREATE FUNCTION dg_trig_fn() RETURNS trigger LANGUAGE plpgsql
+  AS $$ BEGIN NEW.id := -NEW.id; RETURN NEW; END $$;
+CREATE TRIGGER dg_trig_t BEFORE UPDATE ON dg_trig
+  FOR EACH ROW EXECUTE FUNCTION dg_trig_fn();
+CREATE DATA GRANT trig_g AS SELECT (id, b), UPDATE (b)
+  ON dg_trig WHERE (id > 0) TO regress_dg_user;
+ALTER TABLE dg_trig SET (data_grants_only = on);
+SET ROLE regress_dg_user;
+UPDATE dg_trig SET b = 'bx' WHERE id = 1;
+SELECT * FROM dg_trig ORDER BY id;
+RESET ROLE;
+DROP TABLE dg_trig;
+DROP FUNCTION dg_trig_fn();
+
+-- A nested SELECT in a write sees masked values, not an error: v is
+-- partially readable, masked on the row whose predicate does not match
+CREATE TABLE dg_src (id int, k int, v text);
+CREATE TABLE dg_dst (id int, v text);
+INSERT INTO dg_src VALUES (1, 1, 's1'), (2, -1, 's2');
+INSERT INTO dg_dst VALUES (1, 'd1'), (2, 'd2');
+GRANT SELECT, UPDATE ON dg_src, dg_dst TO PUBLIC;
+CREATE DATA GRANT src_all AS SELECT (id) ON dg_src TO regress_dg_user;
+CREATE DATA GRANT src_v AS SELECT (id, v) ON dg_src WHERE (k > 0) TO regress_dg_user;
+CREATE DATA GRANT dst_g AS SELECT (id, v), UPDATE (v) ON dg_dst TO regress_dg_user;
+ALTER TABLE dg_src SET (data_grants_only = on);
+ALTER TABLE dg_dst SET (data_grants_only = on);
+-- A nested SELECT in a write sees masked values (NULL, no error) ...
+SET ROLE regress_dg_user;
+UPDATE dg_dst d SET v = (SELECT s.v FROM dg_src s WHERE s.id = d.id);
+SELECT * FROM dg_dst ORDER BY id;
+-- ... while a direct reference to the masked cell is an error
+UPDATE dg_dst d SET v = s.v FROM dg_src s WHERE d.id = s.id;
+RESET ROLE;
+DROP TABLE dg_src, dg_dst;
+
+-- is_column_authorized in RETURNING sees the new row: after the update the
+-- row no longer matches the SELECT predicate, so note is not readable
+CREATE TABLE dg_ret (id int, status text, note text);
+INSERT INTO dg_ret VALUES (1, 'open', 'n1');
+GRANT SELECT, UPDATE ON dg_ret TO PUBLIC;
+CREATE DATA GRANT ret_sel AS SELECT ON dg_ret WHERE (status = 'open') TO regress_dg_user;
+CREATE DATA GRANT ret_upd AS UPDATE (status) ON dg_ret TO regress_dg_user;
+ALTER TABLE dg_ret SET (data_grants_only = on);
+SET ROLE regress_dg_user;
+UPDATE dg_ret SET status = 'closed' WHERE id = 1 RETURNING is_column_authorized(note);
+RESET ROLE;
+DROP TABLE dg_ret;
+
+-- A whole-row reference in a write counts as referencing every column
+SET ROLE regress_dg_user;
+UPDATE dg_w SET c2 = 0 WHERE dg_w IS NOT NULL;
+RESET ROLE;
+
+-- Function bodies run with the function's own or the caller's identity
+CREATE TABLE dg_fn (id int, k int);
+INSERT INTO dg_fn VALUES (1, 1), (2, -1);
+GRANT SELECT ON dg_fn TO PUBLIC;
+CREATE DATA GRANT fn_g AS SELECT (id, k) ON dg_fn WHERE (k > 0) TO regress_dg_user;
+ALTER TABLE dg_fn SET (data_grants_only = on);
+CREATE FUNCTION dg_fn_def() RETURNS bigint LANGUAGE sql SECURITY DEFINER
+  AS 'SELECT count(*) FROM dg_fn';
+CREATE FUNCTION dg_fn_inv() RETURNS bigint LANGUAGE sql
+  AS 'SELECT count(*) FROM dg_fn';
+SET ROLE regress_dg_user;
+SELECT count(*) FROM dg_fn;
+SELECT dg_fn_def();
+SELECT dg_fn_inv();
+RESET ROLE;
+DROP TABLE dg_fn;
+DROP FUNCTION dg_fn_def(), dg_fn_inv();
+
 -- Grants are tracked in pg_depend and pg_shdepend: dropping a column of the
 -- predicate or of a column list, or a function of the predicate, is blocked
 -- unless it cascades to the whole grant
