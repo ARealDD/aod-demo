@@ -58,7 +58,7 @@ typedef FormData_pg_datagrant *Form_pg_datagrant;
 DECLARE_TOAST(pg_datagrant, 9292, 9293);
 
 DECLARE_UNIQUE_INDEX_PKEY(pg_datagrant_oid_index, 9294, DataGrantOidIndexId, pg_datagrant, btree(oid oid_ops));
-DECLARE_UNIQUE_INDEX(pg_datagrant_dgrelid_dgname_dgcmd_index, 9295, DataGrantRelidNameIndexId, pg_datagrant, btree(dgrelid oid_ops, dgname name_ops, dgcmd char_ops));
+DECLARE_UNIQUE_INDEX(pg_datagrant_dgrelid_dgname_dgcmd_index, 9295, DataGrantRelidNameIndexId, pg_datagrant, btree(dgrelid oid_ops, dgname name_ops, dgcmd char_ops, dgrole oid_ops));
 
 #ifdef EXPOSE_TO_CLIENT_CODE
 

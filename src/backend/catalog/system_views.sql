@@ -105,6 +105,41 @@ CREATE VIEW pg_policies AS
     JOIN pg_catalog.pg_class C ON (C.oid = pol.polrelid)
     LEFT JOIN pg_catalog.pg_namespace N ON (N.oid = C.relnamespace);
 
+CREATE VIEW pg_data_grants AS
+    SELECT
+        D.oid,
+        N.nspname AS schemaname,
+        C.relname AS tablename,
+        D.dgname AS grantname,
+        CASE
+            WHEN D.dgkind = 'f' THEN
+                'FILTER'
+            ELSE
+                'GRANT'
+        END AS kind,
+        CASE
+            WHEN D.dgrole = 0 THEN
+                'PUBLIC'
+            ELSE
+                pg_catalog.pg_get_userbyid(D.dgrole)
+        END AS grantee,
+        CASE D.dgcmd
+            WHEN 'r' THEN 'SELECT'
+            WHEN 'a' THEN 'INSERT'
+            WHEN 'w' THEN 'UPDATE'
+            WHEN 'd' THEN 'DELETE'
+            WHEN '*' THEN 'ALL'
+        END AS cmd,
+        (SELECT pg_catalog.array_agg(A.attname ORDER BY A.attnum)
+           FROM pg_catalog.pg_attribute A,
+                LATERAL pg_catalog.unnest(D.dgcols) AS T(attnum)
+          WHERE A.attrelid = D.dgrelid AND A.attnum = T.attnum) AS cols,
+        D.dgexcept AS excluded,
+        pg_catalog.pg_get_expr(D.dgqual, D.dgrelid) AS predicate
+    FROM pg_catalog.pg_datagrant D
+    JOIN pg_catalog.pg_class C ON (C.oid = D.dgrelid)
+    LEFT JOIN pg_catalog.pg_namespace N ON (N.oid = C.relnamespace);
+
 CREATE VIEW pg_rules AS
     SELECT
         N.nspname AS schemaname,

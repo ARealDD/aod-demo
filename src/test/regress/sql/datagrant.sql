@@ -24,10 +24,10 @@ CREATE FUNCTION dg_leak(text) RETURNS bool LANGUAGE plpgsql COST 0.0000001
   AS $$ BEGIN RAISE NOTICE 'saw %', $1; RETURN true; END $$;
 
 -- Two rectangles: G1 = {id,a,b} x (x > 0), G2 = {id,a,c} x (y > 0)
-SELECT pg_create_data_grant('g1', 'dg_t', 'regress_dg_user', 'SELECT (id, a, b)', 'x > 0');
-SELECT pg_create_data_grant('g2', 'dg_t', 'regress_dg_user', 'SELECT (id, a, c)', 'y > 0');
+CREATE DATA GRANT g1 AS SELECT (id, a, b) ON dg_t WHERE (x > 0) TO regress_dg_user;
+CREATE DATA GRANT g2 AS SELECT (id, a, c) ON dg_t WHERE (y > 0) TO regress_dg_user;
 -- A manager role sees everything (the default privilege list is SELECT)
-SELECT pg_create_data_grant('g_mgr', 'dg_t', 'regress_dg_mgr');
+CREATE DATA GRANT g_mgr AS SELECT ON dg_t TO regress_dg_mgr;
 
 SELECT dgname, dgkind, dgcmd, dgrole::regrole, dgexcept, dgcols
   FROM pg_datagrant WHERE dgrelid = 'dg_t'::regclass ORDER BY dgname, dgcmd;
@@ -109,11 +109,11 @@ SELECT count(*) FROM dg_t;
 RESET ROLE;
 
 -- Filters narrow rows and keep only the listed columns
-SELECT pg_create_data_filter('f1', 'dg_t', 'regress_dg_user', '{id,a,c}', 'id <> 3');
+CREATE DATA GRANT FILTER f1 AS SELECT (id, a, c) ON dg_t WHERE (id <> 3) TO regress_dg_user;
 SET ROLE regress_dg_user;
 SELECT * FROM dg_t ORDER BY id;
 RESET ROLE;
-SELECT pg_drop_data_grant('f1', 'dg_t');
+DROP DATA GRANT f1 ON dg_t;
 
 -- Cached plans follow the current role and grant changes
 PREPARE q AS SELECT id, b, c FROM dg_t ORDER BY id;
@@ -121,13 +121,13 @@ EXECUTE q;
 SET ROLE regress_dg_user;
 EXECUTE q;
 RESET ROLE;
-SELECT pg_drop_data_grant('g2', 'dg_t');
+DROP DATA GRANT g2 ON dg_t;
 SET ROLE regress_dg_user;
 EXECUTE q;
 RESET ROLE;
 EXECUTE q;
 DEALLOCATE q;
-SELECT pg_create_data_grant('g2', 'dg_t', 'regress_dg_user', 'SELECT (id, a, c)', 'y > 0');
+CREATE DATA GRANT g2 AS SELECT (id, a, c) ON dg_t WHERE (y > 0) TO regress_dg_user;
 
 -- Implication: G3 = {id,v} x (k > 0), G4 = {id,w} x (k > 10).
 -- v needs no masking because k > 10 implies k > 0; w does.
@@ -135,10 +135,10 @@ CREATE TABLE dg_s (id int, k int, v text, w text);
 INSERT INTO dg_s VALUES (1, 5, 'v1', 'w1'), (2, 20, 'v2', 'w2'), (3, -1, 'v3', 'w3');
 GRANT SELECT ON dg_s TO PUBLIC;
 ALTER TABLE dg_s SET (data_grants_only = on);
-SELECT pg_create_data_grant('g3', 'dg_s', 'regress_dg_user', 'SELECT (id, v)', 'k > 0');
-SELECT pg_create_data_grant('g4', 'dg_s', 'regress_dg_user', 'SELECT (id, w)', 'k > 10');
+CREATE DATA GRANT g3 AS SELECT (id, v) ON dg_s WHERE (k > 0) TO regress_dg_user;
+CREATE DATA GRANT g4 AS SELECT (id, w) ON dg_s WHERE (k > 10) TO regress_dg_user;
 -- "All columns except k"
-SELECT pg_create_data_grant('g5', 'dg_s', 'regress_dg_mgr', 'SELECT (ALL COLUMNS EXCEPT k)');
+CREATE DATA GRANT g5 AS SELECT (ALL COLUMNS EXCEPT k) ON dg_s TO regress_dg_mgr;
 SET ROLE regress_dg_user;
 EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM dg_s;
 SELECT * FROM dg_s ORDER BY id;
@@ -163,29 +163,47 @@ COPY dg_t (id, c) TO stdout;
 RESET ROLE;
 
 -- Registration checks
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT', 'x > (SELECT 0)');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT', 'x > random()');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT', 'count(*) > 0');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT', 'x > 0; DROP TABLE dg_t');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT', 'x > 0 FROM dg_u');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT', 'nope > 0');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT (nope)');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT (ctid)');
-SELECT pg_create_data_grant('bad', 'dg_v_owner', 'public');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', NULL);
+CREATE DATA GRANT bad AS SELECT ON dg_t WHERE (x > (SELECT 0)) TO public;
+CREATE DATA GRANT bad AS SELECT ON dg_t WHERE (x > random()) TO public;
+CREATE DATA GRANT bad AS SELECT ON dg_t WHERE (count(*) > 0) TO public;
+CREATE DATA GRANT bad AS SELECT ON dg_t WHERE (x > 0) garbage TO public;
+CREATE DATA GRANT bad AS SELECT ON dg_t WHERE (nope > 0) TO public;
+CREATE DATA GRANT bad AS SELECT (nope) ON dg_t TO public;
+CREATE DATA GRANT bad AS SELECT (ctid) ON dg_t TO public;
+CREATE DATA GRANT bad AS SELECT ON dg_v_owner TO public;
 -- privilege lists
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT, select');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'DELETE (a)');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'TRUNCATE');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT (a');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT (a,)');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT (ALL COLUMNS a)');
-SELECT pg_create_data_grant('bad', 'dg_t', 'public', 'SELECT UPDATE');
-SELECT pg_create_data_grant('g1', 'dg_t', 'public');
-SELECT pg_drop_data_grant('nope', 'dg_t');
+CREATE DATA GRANT bad AS SELECT, select ON dg_t TO public;
+CREATE DATA GRANT bad AS DELETE (a) ON dg_t TO public;
+CREATE DATA GRANT bad AS TRUNCATE ON dg_t TO public;
+CREATE DATA GRANT bad AS SELECT a ON dg_t TO public;
+CREATE DATA GRANT bad AS SELECT (a,) ON dg_t TO public;
+CREATE DATA GRANT bad AS SELECT (ALL COLUMNS a) ON dg_t TO public;
+CREATE DATA GRANT bad AS SELECT UPDATE ON dg_t TO public;
+CREATE DATA GRANT g1 AS SELECT ON dg_t TO public;
+DROP DATA GRANT nope ON dg_t;
 SET ROLE regress_dg_user;
-SELECT pg_create_data_grant('bad', 'dg_t', 'public');
+CREATE DATA GRANT bad AS SELECT ON dg_t TO public;
 RESET ROLE;
+
+-- Multiple grantees, OR REPLACE and the catalog view
+CREATE ROLE regress_dg_multi;
+CREATE DATA GRANT multi AS SELECT (id, v) ON dg_s WHERE (k > 0)
+  TO regress_dg_user, regress_dg_multi;
+SET ROLE regress_dg_user;
+SELECT id, v FROM dg_s ORDER BY id;
+RESET ROLE;
+SET ROLE regress_dg_multi;
+SELECT id, v FROM dg_s ORDER BY id;
+RESET ROLE;
+SELECT grantname, kind, grantee, cmd, cols, excluded, predicate
+  FROM pg_data_grants WHERE tablename = 'dg_s' ORDER BY 1, 3, 4;
+CREATE OR REPLACE DATA GRANT multi AS SELECT (id, w) ON dg_s WHERE (k > 10)
+  TO regress_dg_multi;
+SELECT grantname, grantee, cmd, cols, excluded, predicate
+  FROM pg_data_grants WHERE grantname = 'multi' ORDER BY 1, 2;
+DROP DATA GRANT multi ON dg_s;
+DROP DATA GRANT IF EXISTS multi ON dg_s;
+DROP ROLE regress_dg_multi;
 
 --
 -- Write path
@@ -197,8 +215,9 @@ INSERT INTO dg_emp VALUES (1, 'regress_dg_user', 'p1', 100),
                           (2, 'regress_dg_boss', 'p2', 200);
 GRANT SELECT, INSERT, UPDATE, DELETE ON dg_emp TO PUBLIC;
 ALTER TABLE dg_emp SET (data_grants_only = on);
-SELECT pg_create_data_grant('own', 'dg_emp', 'public',
-  'SELECT (id, owner, phone), UPDATE (phone, owner)', 'owner = current_user');
+CREATE DATA GRANT own
+  AS SELECT (id, owner, phone), UPDATE (phone, owner)
+  ON dg_emp WHERE (owner = current_user) TO public;
 SELECT dgname, dgcmd, dgcols FROM pg_datagrant
   WHERE dgrelid = 'dg_emp'::regclass ORDER BY dgcmd;
 SET ROLE regress_dg_user;
@@ -223,10 +242,12 @@ CREATE TABLE dg_w (id int, k int, c1 int, c2 int);
 INSERT INTO dg_w VALUES (1, 0, 20, 5), (2, 1, 5, 5), (3, 0, 5, 5);
 GRANT SELECT, INSERT, UPDATE, DELETE ON dg_w TO PUBLIC;
 ALTER TABLE dg_w SET (data_grants_only = on);
-SELECT pg_create_data_grant('g1', 'dg_w', 'regress_dg_user',
-  'SELECT (id, c1, c2), UPDATE (id, c1, c2)', 'c1 > 10');
-SELECT pg_create_data_grant('g2', 'dg_w', 'regress_dg_user',
-  'SELECT (id, c2), UPDATE (id, c2), INSERT (id, k, c2), DELETE', 'k = 1');
+CREATE DATA GRANT g1
+  AS SELECT (id, c1, c2), UPDATE (id, c1, c2)
+  ON dg_w WHERE (c1 > 10) TO regress_dg_user;
+CREATE DATA GRANT g2
+  AS SELECT (id, c2), UPDATE (id, c2), INSERT (id, k, c2), DELETE
+  ON dg_w WHERE (k = 1) TO regress_dg_user;
 SET ROLE regress_dg_user;
 SELECT * FROM dg_w ORDER BY id;
 -- WHERE sees masked values, like SELECT: row 2 is not selected
@@ -281,8 +302,8 @@ CREATE TABLE dg_r (id int, status text, note text);
 INSERT INTO dg_r VALUES (1, 'open', 'n1');
 GRANT SELECT, UPDATE ON dg_r TO PUBLIC;
 ALTER TABLE dg_r SET (data_grants_only = on);
-SELECT pg_create_data_grant('gs', 'dg_r', 'regress_dg_user', 'SELECT', $$status = 'open'$$);
-SELECT pg_create_data_grant('gu', 'dg_r', 'regress_dg_user', 'UPDATE (status)');
+CREATE DATA GRANT gs AS SELECT ON dg_r WHERE (status = 'open') TO regress_dg_user;
+CREATE DATA GRANT gu AS UPDATE (status) ON dg_r TO regress_dg_user;
 SET ROLE regress_dg_user;
 BEGIN;
 UPDATE dg_r SET status = 'closed' RETURNING *;
@@ -297,8 +318,9 @@ CREATE TABLE dg_f (id int, region text, note text, memo text);
 INSERT INTO dg_f VALUES (1, 'east', 'n1', 'm1'), (2, 'west', 'n2', 'm2');
 GRANT SELECT, INSERT, UPDATE ON dg_f TO PUBLIC;
 ALTER TABLE dg_f SET (data_grants_only = on);
-SELECT pg_create_data_grant('g', 'dg_f', 'regress_dg_user', 'SELECT, INSERT, UPDATE');
-SELECT pg_create_data_filter('f', 'dg_f', 'regress_dg_user', '{id,region,note}', $$region = 'east'$$);
+CREATE DATA GRANT g AS SELECT, INSERT, UPDATE ON dg_f TO regress_dg_user;
+CREATE DATA GRANT FILTER f AS SELECT (id, region, note)
+  ON dg_f WHERE (region = 'east') TO regress_dg_user;
 SET ROLE regress_dg_user;
 SELECT * FROM dg_f ORDER BY id;
 BEGIN;
@@ -447,13 +469,15 @@ GRANT SELECT ON dg_dep TO PUBLIC;
 CREATE FUNCTION dg_dep_fn(int) RETURNS bool IMMUTABLE LANGUAGE sql
   AS 'SELECT $1 > 0';
 CREATE ROLE regress_dg_dep;
-SELECT pg_create_data_grant('dep_g', 'dg_dep', 'regress_dg_user',
-                            'SELECT (id, note), UPDATE (note)', 'k > 0');
-SELECT pg_create_data_grant('dep_h', 'dg_dep', 'regress_dg_user',
-                            'SELECT (id, ssn)', 'dg_dep_fn(k)');
-SELECT pg_create_data_filter('dep_f', 'dg_dep', 'regress_dg_user', '{id, k}',
-                             'note IS NOT NULL');
-SELECT pg_create_data_grant('dep_d', 'dg_dep', 'regress_dg_dep', 'SELECT (id)');
+CREATE DATA GRANT dep_g
+  AS SELECT (id, note), UPDATE (note) ON dg_dep WHERE (k > 0)
+  TO regress_dg_user;
+CREATE DATA GRANT dep_h
+  AS SELECT (id, ssn) ON dg_dep WHERE (dg_dep_fn(k))
+  TO regress_dg_user;
+CREATE DATA GRANT FILTER dep_f AS SELECT (id, k)
+  ON dg_dep WHERE (note IS NOT NULL) TO regress_dg_user;
+CREATE DATA GRANT dep_d AS SELECT (id) ON dg_dep TO regress_dg_dep;
 ALTER TABLE dg_dep SET (data_grants_only = on);
 ALTER TABLE dg_dep DROP COLUMN k;
 ALTER TABLE dg_dep DROP COLUMN note;
@@ -477,8 +501,8 @@ DROP OWNED BY regress_dg_dep;
 DROP ROLE regress_dg_dep;
 SELECT dgname FROM pg_datagrant WHERE dgrelid = 'dg_dep'::regclass ORDER BY 1;
 -- CASCADE drops the whole grant, with all its operations
-SELECT pg_create_data_grant('dep_c', 'dg_dep', 'regress_dg_mgr',
-                            'SELECT, UPDATE', 'kk > 0');
+CREATE DATA GRANT dep_c
+  AS SELECT, UPDATE ON dg_dep WHERE (kk > 0) TO regress_dg_mgr;
 ALTER TABLE dg_dep DROP COLUMN kk CASCADE;
 SELECT count(*) FROM pg_datagrant WHERE dgrelid = 'dg_dep'::regclass;
 DROP TABLE dg_dep;

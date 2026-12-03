@@ -165,6 +165,8 @@ static Node *makeBitStringConst(char *str, int location);
 static Node *makeNullAConst(int location);
 static Node *makeAConst(Node *v, int location);
 static RoleSpec *makeRoleSpec(RoleSpecType type, int location);
+static Node *makeDataGrantPrivSpec(const char *name, List *cols, bool except,
+								   bool cols_given);
 static void check_qualified_name(List *names, core_yyscan_t yyscanner);
 static List *check_func_name(List *names, core_yyscan_t yyscanner);
 static List *check_indirection(List *indirection, core_yyscan_t yyscanner);
@@ -309,6 +311,10 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 		CreateMatViewStmt RefreshMatViewStmt CreateAmStmt
 		CreatePublicationStmt AlterPublicationStmt
 		CreateSubscriptionStmt AlterSubscriptionStmt DropSubscriptionStmt
+		CreateDataGrantStmt DropDataGrantStmt
+
+%type <node>	data_grant_priv data_grant_opt_where
+%type <list>	data_grant_priv_list data_grant_col_list data_grant_grantee_list
 
 %type <node>	select_no_parens select_with_parens select_clause
 				simple_select values_clause
@@ -1047,6 +1053,8 @@ stmt:
 			| CreatePublicationStmt
 			| AlterOpFamilyStmt
 			| CreatePolicyStmt
+			| CreateDataGrantStmt
+			| DropDataGrantStmt
 			| CreatePLangStmt
 			| CreateSchemaStmt
 			| CreateSeqStmt
@@ -5928,6 +5936,105 @@ AlterPolicyStmt:
 					n->with_check = $8;
 					$$ = (Node *) n;
 				}
+		;
+
+/*****************************************************************************
+ *
+ *		CREATE DATA GRANT and DROP DATA GRANT
+ *
+ *****************************************************************************/
+
+CreateDataGrantStmt:
+			CREATE opt_or_replace DATA_P GRANT ColId AS data_grant_priv_list
+				ON qualified_name data_grant_opt_where TO data_grant_grantee_list
+				{
+					CreateDataGrantStmt *n = makeNode(CreateDataGrantStmt);
+
+					n->grantname = $5;
+					n->is_filter = false;
+					n->replace = $2;
+					n->privs = $7;
+					n->relation = $9;
+					n->whereClause = $10;
+					n->grantees = $12;
+					$$ = (Node *) n;
+				}
+			| CREATE opt_or_replace DATA_P GRANT FILTER ColId AS data_grant_priv_list
+				ON qualified_name data_grant_opt_where TO data_grant_grantee_list
+				{
+					CreateDataGrantStmt *n = makeNode(CreateDataGrantStmt);
+
+					n->grantname = $6;
+					n->is_filter = true;
+					n->replace = $2;
+					n->privs = $8;
+					n->relation = $10;
+					n->whereClause = $11;
+					n->grantees = $13;
+					$$ = (Node *) n;
+				}
+		;
+
+DropDataGrantStmt:
+			DROP DATA_P GRANT ColId ON qualified_name
+				{
+					DropDataGrantStmt *n = makeNode(DropDataGrantStmt);
+
+					n->grantname = $4;
+					n->missing_ok = false;
+					n->relation = $6;
+					$$ = (Node *) n;
+				}
+			| DROP DATA_P GRANT IF_P EXISTS ColId ON qualified_name
+				{
+					DropDataGrantStmt *n = makeNode(DropDataGrantStmt);
+
+					n->grantname = $6;
+					n->missing_ok = true;
+					n->relation = $8;
+					$$ = (Node *) n;
+				}
+		;
+
+data_grant_priv_list:
+			data_grant_priv							{ $$ = list_make1($1); }
+			| data_grant_priv_list ',' data_grant_priv { $$ = lappend($1, $3); }
+		;
+
+data_grant_priv:
+			SELECT data_grant_col_list
+				{ $$ = makeDataGrantPrivSpec("SELECT", $2, false, $2 != NIL); }
+			| SELECT '(' ALL COLUMNS EXCEPT columnList ')'
+				{ $$ = makeDataGrantPrivSpec("SELECT", $6, true, true); }
+			| SELECT '(' ')'
+				{ $$ = makeDataGrantPrivSpec("SELECT", NIL, false, true); }
+			| INSERT data_grant_col_list
+				{ $$ = makeDataGrantPrivSpec("INSERT", $2, false, $2 != NIL); }
+			| INSERT '(' ALL COLUMNS EXCEPT columnList ')'
+				{ $$ = makeDataGrantPrivSpec("INSERT", $6, true, true); }
+			| UPDATE data_grant_col_list
+				{ $$ = makeDataGrantPrivSpec("UPDATE", $2, false, $2 != NIL); }
+			| UPDATE '(' ALL COLUMNS EXCEPT columnList ')'
+				{ $$ = makeDataGrantPrivSpec("UPDATE", $6, true, true); }
+			| DELETE_P
+				{ $$ = makeDataGrantPrivSpec("DELETE", NIL, false, false); }
+			| DELETE_P '(' columnList ')'
+				{ $$ = makeDataGrantPrivSpec("DELETE", $3, false, true); }
+		;
+
+data_grant_col_list:
+			/* EMPTY */								{ $$ = NIL; }
+			| '(' columnList ')'					{ $$ = $2; }
+		;
+
+data_grant_opt_where:
+			WHERE '(' a_expr ')'					{ $$ = $3; }
+			| /* EMPTY */							{ $$ = NULL; }
+		;
+
+data_grant_grantee_list:
+			RoleSpec								{ $$ = list_make1($1); }
+			| data_grant_grantee_list ',' RoleSpec	{ $$ = lappend($1, $3); }
 		;
 
 RowSecurityOptionalExpr:
@@ -18887,6 +18994,21 @@ makeRoleSpec(RoleSpecType type, int location)
 	spec->location = location;
 
 	return spec;
+}
+
+/* makeDataGrantPrivSpec --- build one operation of a data grant */
+static Node *
+makeDataGrantPrivSpec(const char *name, List *cols, bool except,
+					  bool cols_given)
+{
+	DataGrantPrivSpec *p = makeNode(DataGrantPrivSpec);
+
+	p->priv_name = pstrdup(name);
+	p->cols = cols;
+	p->except = except;
+	p->cols_given = cols_given;
+
+	return (Node *) p;
 }
 
 /* check_qualified_name --- check the result of qualified_name production

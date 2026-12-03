@@ -2760,6 +2760,83 @@ describeOneTableDetails(const char *schemaname,
 			PQclear(result);
 		}
 
+		/* print any data grants */
+		if (pset.sversion >= 180000)
+		{
+			/* skip silently if this server has no data grants catalog */
+			printfPQExpBuffer(&buf,
+							  "SELECT 1 FROM pg_catalog.pg_class"
+							  " WHERE relname = 'pg_datagrant'");
+			result = PSQLexec(buf.data);
+			if (!result)
+				goto error_return;
+			tuples = PQntuples(result);
+			PQclear(result);
+			if (tuples == 0)
+				goto no_data_grants;
+
+			printfPQExpBuffer(&buf,
+							  "SELECT d.dgname, d.dgkind,"
+							  " CASE WHEN d.dgrole = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(d.dgrole) END,\n"
+							  "  pg_catalog.string_agg(\n"
+							  "    CASE\n"
+							  "      WHEN d.dgkind = 'f' THEN\n"
+							  "        'SELECT' || coalesce(' (' || cols.names || ')', '')\n"
+							  "      ELSE\n"
+							  "        (CASE d.dgcmd"
+							  "           WHEN 'r' THEN 'SELECT'"
+							  "           WHEN 'a' THEN 'INSERT'"
+							  "           WHEN 'w' THEN 'UPDATE'"
+							  "           WHEN 'd' THEN 'DELETE'"
+							  "           ELSE d.dgcmd::text END)\n"
+							  "        || CASE"
+							  "             WHEN d.dgcols IS NULL THEN ''"
+							  "             WHEN d.dgexcept THEN ' (ALL COLUMNS EXCEPT ' || cols.names || ')'"
+							  "             ELSE ' (' || cols.names || ')'"
+							  "           END\n"
+							  "    END, ', ' ORDER BY d.oid),\n"
+							  "  pg_catalog.pg_get_expr(d.dgqual, d.dgrelid)\n"
+							  "FROM pg_catalog.pg_datagrant d\n"
+							  "CROSS JOIN LATERAL (SELECT pg_catalog.array_to_string(ARRAY(\n"
+							  "    SELECT a.attname FROM pg_catalog.pg_attribute a\n"
+							  "    WHERE a.attrelid = d.dgrelid AND a.attnum = ANY (d.dgcols)\n"
+							  "    ORDER BY a.attnum), ', ')) cols(names)\n"
+							  "WHERE d.dgrelid = '%s'\n"
+							  "GROUP BY d.dgname, d.dgkind, d.dgrole,"
+							  "  pg_catalog.pg_get_expr(d.dgqual, d.dgrelid)\n"
+							  "ORDER BY 1, 3;",
+							  oid);
+
+			result = PSQLexec(buf.data);
+			if (!result)
+				goto error_return;
+			else
+				tuples = PQntuples(result);
+
+			if (tuples > 0)
+			{
+				printTableAddFooter(&cont, _("Data grants:"));
+				for (i = 0; i < tuples; i++)
+				{
+					printfPQExpBuffer(&buf, "    %s\"%s\" AS %s TO %s",
+									  strcmp(PQgetvalue(result, i, 1), "f") == 0 ?
+									  "FILTER " : "",
+									  PQgetvalue(result, i, 0),
+									  PQgetvalue(result, i, 3),
+									  PQgetvalue(result, i, 2));
+
+					if (!PQgetisnull(result, i, 4))
+						appendPQExpBuffer(&buf, " WHERE %s",
+										  PQgetvalue(result, i, 4));
+
+					printTableAddFooter(&cont, buf.data);
+				}
+			}
+			PQclear(result);
+		}
+
+no_data_grants:
+
 		/* print any extended statistics */
 		if (pset.sversion >= 140000)
 		{

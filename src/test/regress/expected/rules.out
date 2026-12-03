@@ -1340,6 +1340,35 @@ pg_cursors| SELECT name,
     is_scrollable,
     creation_time
    FROM pg_cursor() c(name, statement, is_holdable, is_binary, is_scrollable, creation_time);
+pg_data_grants| SELECT d.oid,
+    n.nspname AS schemaname,
+    c.relname AS tablename,
+    d.dgname AS grantname,
+        CASE
+            WHEN (d.dgkind = 'f'::"char") THEN 'FILTER'::text
+            ELSE 'GRANT'::text
+        END AS kind,
+        CASE
+            WHEN (d.dgrole = (0)::oid) THEN 'PUBLIC'::name
+            ELSE pg_get_userbyid(d.dgrole)
+        END AS grantee,
+        CASE d.dgcmd
+            WHEN 'r'::"char" THEN 'SELECT'::text
+            WHEN 'a'::"char" THEN 'INSERT'::text
+            WHEN 'w'::"char" THEN 'UPDATE'::text
+            WHEN 'd'::"char" THEN 'DELETE'::text
+            WHEN '*'::"char" THEN 'ALL'::text
+            ELSE NULL::text
+        END AS cmd,
+    ( SELECT array_agg(a.attname ORDER BY a.attnum) AS array_agg
+           FROM pg_attribute a,
+            LATERAL unnest(d.dgcols) t(attnum)
+          WHERE ((a.attrelid = d.dgrelid) AND (a.attnum = t.attnum))) AS cols,
+    d.dgexcept AS excluded,
+    pg_get_expr(d.dgqual, d.dgrelid) AS predicate
+   FROM ((pg_datagrant d
+     JOIN pg_class c ON ((c.oid = d.dgrelid)))
+     LEFT JOIN pg_namespace n ON ((n.oid = c.relnamespace)));
 pg_file_settings| SELECT sourcefile,
     sourceline,
     seqno,

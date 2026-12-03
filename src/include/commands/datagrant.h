@@ -11,6 +11,7 @@
 #define DATAGRANT_H
 
 #include "nodes/bitmapset.h"
+#include "nodes/parsenodes.h"
 #include "nodes/primnodes.h"
 #include "utils/relcache.h"
 
@@ -24,6 +25,8 @@ typedef struct DataGrantEntry
 	Expr	   *qual;			/* row predicate, Vars numbered 1; NULL = true */
 } DataGrantEntry;
 
+extern void CreateDataGrant(CreateDataGrantStmt *stmt);
+extern void DropDataGrant(DropDataGrantStmt *stmt);
 extern bool DataGrantsEnforced(Relation rel, Oid user_id);
 extern List *GetDataGrantsForUser(Relation rel, Oid user_id);
 extern void RemoveDataGrantById(Oid grantoid);

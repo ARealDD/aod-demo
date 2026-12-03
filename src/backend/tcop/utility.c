@@ -32,6 +32,7 @@
 #include "commands/conversioncmds.h"
 #include "commands/copy.h"
 #include "commands/createas.h"
+#include "commands/datagrant.h"
 #include "commands/dbcommands.h"
 #include "commands/defrem.h"
 #include "commands/discard.h"
@@ -166,6 +167,8 @@ ClassifyUtilityCommandAsReadOnly(Node *parsetree)
 		case T_CreateAmStmt:
 		case T_CreateCastStmt:
 		case T_CreateConversionStmt:
+		case T_CreateDataGrantStmt:
+		case T_DropDataGrantStmt:
 		case T_CreateDomainStmt:
 		case T_CreateEnumStmt:
 		case T_CreateEventTrigStmt:
@@ -1831,6 +1834,16 @@ ProcessUtilitySlow(ParseState *pstate,
 				address = CreatePolicy((CreatePolicyStmt *) parsetree);
 				break;
 
+			case T_CreateDataGrantStmt: /* CREATE DATA GRANT */
+				CreateDataGrant((CreateDataGrantStmt *) parsetree);
+				commandCollected = true;
+				break;
+
+			case T_DropDataGrantStmt:	/* DROP DATA GRANT */
+				DropDataGrant((DropDataGrantStmt *) parsetree);
+				commandCollected = true;
+				break;
+
 			case T_AlterPolicyStmt: /* ALTER POLICY */
 				address = AlterPolicy((AlterPolicyStmt *) parsetree);
 				break;
@@ -3056,6 +3069,14 @@ CreateCommandTag(Node *parsetree)
 			tag = CMDTAG_CREATE_POLICY;
 			break;
 
+		case T_CreateDataGrantStmt:
+			tag = CMDTAG_CREATE_DATA_GRANT;
+			break;
+
+		case T_DropDataGrantStmt:
+			tag = CMDTAG_DROP_DATA_GRANT;
+			break;
+
 		case T_AlterPolicyStmt:
 			tag = CMDTAG_ALTER_POLICY;
 			break;
@@ -3662,6 +3683,11 @@ GetCommandLogLevel(Node *parsetree)
 			break;
 
 		case T_CreatePolicyStmt:
+			lev = LOGSTMT_DDL;
+			break;
+
+		case T_CreateDataGrantStmt:
+		case T_DropDataGrantStmt:
 			lev = LOGSTMT_DDL;
 			break;
 

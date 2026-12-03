@@ -3070,6 +3070,43 @@ typedef struct CreatePolicyStmt
 } CreatePolicyStmt;
 
 /*----------------------
+ *		CREATE DATA GRANT statement
+ *----------------------
+ */
+typedef struct DataGrantPrivSpec
+{
+	NodeTag		type;
+	char	   *priv_name;		/* SELECT, INSERT, UPDATE or DELETE */
+	List	   *cols;			/* column names, or NIL */
+	bool		except;			/* cols are the excluded columns */
+	bool		cols_given;		/* a column list was written */
+} DataGrantPrivSpec;
+
+typedef struct CreateDataGrantStmt
+{
+	NodeTag		type;
+	char	   *grantname;		/* name of the grant or filter */
+	bool		is_filter;		/* CREATE DATA GRANT FILTER */
+	bool		replace;		/* OR REPLACE */
+	RangeVar   *relation;		/* the table the grant applies to */
+	List	   *privs;			/* DataGrantPrivSpec list */
+	Node	   *whereClause;	/* predicate, or NULL for true */
+	List	   *grantees;		/* RoleSpec list */
+} CreateDataGrantStmt;
+
+/*----------------------
+ *		DROP DATA GRANT statement
+ *----------------------
+ */
+typedef struct DropDataGrantStmt
+{
+	NodeTag		type;
+	char	   *grantname;
+	bool		missing_ok;		/* IF EXISTS */
+	RangeVar   *relation;
+} DropDataGrantStmt;
+
+/*----------------------
  *		Alter POLICY Statement
  *----------------------
  */
