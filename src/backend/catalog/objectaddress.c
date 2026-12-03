@@ -32,6 +32,7 @@
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_conversion.h"
 #include "catalog/pg_database.h"
+#include "catalog/pg_datagrant.h"
 #include "catalog/pg_default_acl.h"
 #include "catalog/pg_event_trigger.h"
 #include "catalog/pg_extension.h"
@@ -494,6 +495,20 @@ static const ObjectPropertyType ObjectProperty[] =
 		InvalidAttrNumber,
 		InvalidAttrNumber,
 		OBJECT_POLICY,
+		false
+	},
+	{
+		"data grant",
+		DataGrantRelationId,
+		DataGrantOidIndexId,
+		-1,
+		-1,
+		Anum_pg_datagrant_oid,
+		Anum_pg_datagrant_dgname,
+		InvalidAttrNumber,
+		InvalidAttrNumber,
+		InvalidAttrNumber,
+		OBJECT_DATA_GRANT,
 		false
 	},
 	{
@@ -3976,6 +3991,41 @@ getObjectDescription(const ObjectAddress *object, bool missing_ok)
 				break;
 			}
 
+		case DataGrantRelationId:
+			{
+				Relation	catrel;
+				HeapTuple	tup;
+				Form_pg_datagrant grant;
+				StringInfoData rel;
+
+				catrel = table_open(DataGrantRelationId, AccessShareLock);
+				tup = get_catalog_object_by_oid(catrel, Anum_pg_datagrant_oid,
+												object->objectId);
+				if (!HeapTupleIsValid(tup))
+				{
+					if (!missing_ok)
+						elog(ERROR, "could not find tuple for data grant %u",
+							 object->objectId);
+
+					table_close(catrel, AccessShareLock);
+					break;
+				}
+
+				grant = (Form_pg_datagrant) GETSTRUCT(tup);
+
+				initStringInfo(&rel);
+				getRelationDescription(&rel, grant->dgrelid, false);
+
+				/* translator: first %s is "data grant" or "data filter" */
+				appendStringInfo(&buffer, _("%s %s on %s"),
+								 grant->dgkind == DATAGRANT_KIND_FILTER ?
+								 _("data filter") : _("data grant"),
+								 NameStr(grant->dgname), rel.data);
+				pfree(rel.data);
+				table_close(catrel, AccessShareLock);
+				break;
+			}
+
 		case PublicationRelationId:
 			{
 				char	   *pubname = get_publication_name(object->objectId,
@@ -4669,6 +4719,32 @@ getObjectTypeDescription(const ObjectAddress *object, bool missing_ok)
 		case TransformRelationId:
 			appendStringInfoString(&buffer, "transform");
 			break;
+
+		case DataGrantRelationId:
+			{
+				Relation	catrel;
+				HeapTuple	tup;
+				Form_pg_datagrant grant;
+
+				catrel = table_open(DataGrantRelationId, AccessShareLock);
+				tup = get_catalog_object_by_oid(catrel, Anum_pg_datagrant_oid,
+												object->objectId);
+				if (!HeapTupleIsValid(tup))
+				{
+					if (!missing_ok)
+						elog(ERROR, "could not find tuple for data grant %u",
+							 object->objectId);
+
+					table_close(catrel, AccessShareLock);
+					break;
+				}
+				grant = (Form_pg_datagrant) GETSTRUCT(tup);
+				appendStringInfoString(&buffer,
+									   grant->dgkind == DATAGRANT_KIND_FILTER ?
+									   "data filter" : "data grant");
+				table_close(catrel, AccessShareLock);
+				break;
+			}
 
 		default:
 			elog(ERROR, "unsupported object class: %u", object->classId);
@@ -5892,6 +5968,37 @@ getObjectIdentityParts(const ObjectAddress *object,
 					*objname = lappend(*objname, pstrdup(NameStr(policy->polname)));
 
 				table_close(polDesc, AccessShareLock);
+				break;
+			}
+
+		case DataGrantRelationId:
+			{
+				Relation	catDesc;
+				HeapTuple	tup;
+				Form_pg_datagrant grant;
+
+				catDesc = table_open(DataGrantRelationId, AccessShareLock);
+				tup = get_catalog_object_by_oid(catDesc, Anum_pg_datagrant_oid,
+												object->objectId);
+				if (!HeapTupleIsValid(tup))
+				{
+					if (!missing_ok)
+						elog(ERROR, "could not find tuple for data grant %u",
+							 object->objectId);
+
+					table_close(catDesc, AccessShareLock);
+					break;
+				}
+				grant = (Form_pg_datagrant) GETSTRUCT(tup);
+
+				appendStringInfo(&buffer, "%s on ",
+								 quote_identifier(NameStr(grant->dgname)));
+				getRelationIdentity(&buffer, grant->dgrelid, objname, false);
+				if (objname)
+					*objname = lappend(*objname,
+									   pstrdup(NameStr(grant->dgname)));
+
+				table_close(catDesc, AccessShareLock);
 				break;
 			}
 

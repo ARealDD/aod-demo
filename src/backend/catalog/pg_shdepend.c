@@ -25,6 +25,7 @@
 #include "catalog/pg_auth_members.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_conversion.h"
+#include "catalog/pg_datagrant.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_default_acl.h"
 #include "catalog/pg_event_trigger.h"
@@ -1416,9 +1417,11 @@ shdepDropOwned(List *roleids, DropBehavior behavior)
 
 					/*
 					 * Try to remove role from policy; if unable to, remove
-					 * policy.
+					 * policy.  A data grant has a single grantee, so it is
+					 * always removed, like a policy that loses its last role.
 					 */
-					if (!RemoveRoleFromObjectPolicy(roleid,
+					if (sdepForm->classid == DataGrantRelationId ||
+						!RemoveRoleFromObjectPolicy(roleid,
 													sdepForm->classid,
 													sdepForm->objid))
 					{

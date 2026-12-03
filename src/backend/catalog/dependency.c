@@ -34,6 +34,7 @@
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_conversion.h"
 #include "catalog/pg_database.h"
+#include "catalog/pg_datagrant.h"
 #include "catalog/pg_default_acl.h"
 #include "catalog/pg_depend.h"
 #include "catalog/pg_event_trigger.h"
@@ -66,6 +67,7 @@
 #include "catalog/pg_type.h"
 #include "catalog/pg_user_mapping.h"
 #include "commands/comment.h"
+#include "commands/datagrant.h"
 #include "commands/defrem.h"
 #include "commands/event_trigger.h"
 #include "commands/extension.h"
@@ -1430,6 +1432,10 @@ doDeletion(const ObjectAddress *object, int flags)
 
 		case PolicyRelationId:
 			RemovePolicyById(object->objectId);
+			break;
+
+		case DataGrantRelationId:
+			RemoveDataGrantById(object->objectId);
 			break;
 
 		case PublicationNamespaceRelationId:

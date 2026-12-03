@@ -1934,11 +1934,6 @@ heap_drop_with_catalog(Oid relid)
 	RelationRemoveInheritance(relid);
 
 	/*
-	 * remove data grants (not tracked in pg_depend)
-	 */
-	RemoveDataGrantsForRelation(relid);
-
-	/*
 	 * delete statistics
 	 */
 	RemoveStatistics(relid, 0);

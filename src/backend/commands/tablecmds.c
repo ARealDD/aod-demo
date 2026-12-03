@@ -38,6 +38,7 @@
 #include "catalog/pg_attrdef.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_constraint.h"
+#include "catalog/pg_datagrant.h"
 #include "catalog/pg_depend.h"
 #include "catalog/pg_foreign_table.h"
 #include "catalog/pg_inherits.h"
@@ -57,6 +58,7 @@
 #include "catalog/toasting.h"
 #include "commands/cluster.h"
 #include "commands/comment.h"
+#include "commands/datagrant.h"
 #include "commands/defrem.h"
 #include "commands/event_trigger.h"
 #include "commands/sequence.h"
@@ -15202,6 +15204,24 @@ RememberAllDependentForRebuilding(AlteredTableInfo *tab, AlterTableType subtype,
 					ereport(ERROR,
 							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							 errmsg("cannot alter type of a column used in a policy definition"),
+							 errdetail("%s depends on column \"%s\"",
+									   getObjectDescription(&foundObject, false),
+									   colName)));
+				break;
+
+			case DataGrantRelationId:
+
+				/*
+				 * A data grant depends on a column because the column is named
+				 * in its column list or its predicate.  The column lists record
+				 * column numbers, so retyping one of their columns is fine, but
+				 * a predicate would have to be re-analyzed; punt on that.
+				 */
+				if (subtype == AT_AlterColumnType &&
+					DataGrantPredicateUsesColumn(foundObject.objectId, attnum))
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("cannot alter type of a column used in a data grant predicate"),
 							 errdetail("%s depends on column \"%s\"",
 									   getObjectDescription(&foundObject, false),
 									   colName)));

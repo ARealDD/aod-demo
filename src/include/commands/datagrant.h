@@ -26,6 +26,7 @@ typedef struct DataGrantEntry
 
 extern bool DataGrantsEnforced(Relation rel, Oid user_id);
 extern List *GetDataGrantsForUser(Relation rel, Oid user_id);
-extern void RemoveDataGrantsForRelation(Oid relid);
+extern void RemoveDataGrantById(Oid grantoid);
+extern bool DataGrantPredicateUsesColumn(Oid grantoid, AttrNumber attnum);
 
 #endif							/* DATAGRANT_H */

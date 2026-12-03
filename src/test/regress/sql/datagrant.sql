@@ -438,12 +438,50 @@ DROP INDEX dg_t_b_idx;
 DROP TABLE dg_plain;
 DROP FUNCTION dg_same(text), dg_echo(text);
 
--- Grants are not tracked in pg_depend: a predicate on a dropped column
--- fails when used
-ALTER TABLE dg_s DROP COLUMN k;
+-- Grants are tracked in pg_depend and pg_shdepend: dropping a column of the
+-- predicate or of a column list, or a function of the predicate, is blocked
+-- unless it cascades to the whole grant
+CREATE TABLE dg_dep (id int, k int, note text, ssn text);
+INSERT INTO dg_dep VALUES (1, 1, 'n1', 's1');
+GRANT SELECT ON dg_dep TO PUBLIC;
+CREATE FUNCTION dg_dep_fn(int) RETURNS bool IMMUTABLE LANGUAGE sql
+  AS 'SELECT $1 > 0';
+CREATE ROLE regress_dg_dep;
+SELECT pg_create_data_grant('dep_g', 'dg_dep', 'regress_dg_user',
+                            'SELECT (id, note), UPDATE (note)', 'k > 0');
+SELECT pg_create_data_grant('dep_h', 'dg_dep', 'regress_dg_user',
+                            'SELECT (id, ssn)', 'dg_dep_fn(k)');
+SELECT pg_create_data_filter('dep_f', 'dg_dep', 'regress_dg_user', '{id, k}',
+                             'note IS NOT NULL');
+SELECT pg_create_data_grant('dep_d', 'dg_dep', 'regress_dg_dep', 'SELECT (id)');
+ALTER TABLE dg_dep SET (data_grants_only = on);
+ALTER TABLE dg_dep DROP COLUMN k;
+ALTER TABLE dg_dep DROP COLUMN note;
+ALTER TABLE dg_dep DROP COLUMN ssn;
+-- only the predicate is re-analyzed on a type change
+ALTER TABLE dg_dep ALTER COLUMN k TYPE bigint;
+ALTER TABLE dg_dep ALTER COLUMN id TYPE bigint;
+DROP FUNCTION dg_dep_fn(int);
+-- renaming is harmless: the column lists and predicates use column numbers
+ALTER TABLE dg_dep RENAME COLUMN k TO kk;
+-- the grants are still in place
 SET ROLE regress_dg_user;
-SELECT * FROM dg_s;
+SELECT * FROM dg_dep;
 RESET ROLE;
+SELECT pg_describe_object('pg_datagrant'::regclass, oid, 0) FROM pg_datagrant
+ WHERE dgrelid = 'dg_dep'::regclass ORDER BY 1;
+-- DROP ROLE is blocked while the role holds a grant
+DROP ROLE regress_dg_dep;
+-- DROP OWNED removes the grants of one role only
+DROP OWNED BY regress_dg_dep;
+DROP ROLE regress_dg_dep;
+SELECT dgname FROM pg_datagrant WHERE dgrelid = 'dg_dep'::regclass ORDER BY 1;
+-- CASCADE drops the whole grant, with all its operations
+SELECT pg_create_data_grant('dep_c', 'dg_dep', 'regress_dg_mgr',
+                            'SELECT, UPDATE', 'kk > 0');
+ALTER TABLE dg_dep DROP COLUMN kk CASCADE;
+SELECT count(*) FROM pg_datagrant WHERE dgrelid = 'dg_dep'::regclass;
+DROP TABLE dg_dep;
 
 -- Grants go away with their table
 DROP TABLE dg_copy;

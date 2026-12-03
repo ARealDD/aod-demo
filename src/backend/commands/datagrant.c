@@ -12,9 +12,10 @@
  * rewrite/rewriteDataGrant.c).
  *
  * This is a demo: grants are registered through SQL functions instead of
- * dedicated DDL, and they are not tracked in pg_depend (they are removed
- * together with their table; a predicate whose columns were dropped or
- * retyped raises an error when used).
+ * dedicated DDL.  They are tracked in pg_depend (the table, the objects in
+ * the predicate and the columns of the column lists) and pg_shdepend (the
+ * grantee), so dropping any of these is blocked unless it cascades to the
+ * whole grant.
  *
  * src/backend/commands/datagrant.c
  *
@@ -26,12 +27,16 @@
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "catalog/catalog.h"
+#include "catalog/dependency.h"
 #include "catalog/indexing.h"
+#include "catalog/objectaddress.h"
+#include "catalog/pg_authid.h"
 #include "catalog/pg_datagrant.h"
 #include "commands/datagrant.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "nodes/readfuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_clause.h"
 #include "parser/parse_collate.h"
@@ -156,6 +161,7 @@ pg_drop_data_grant(PG_FUNCTION_ARGS)
 	ScanKeyData skey[2];
 	SysScanDesc scan;
 	HeapTuple	tup;
+	ObjectAddresses *objects = new_object_addresses();
 	bool		found = false;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
@@ -177,10 +183,15 @@ pg_drop_data_grant(PG_FUNCTION_ARGS)
 							  NULL, 2, skey);
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
-		CatalogTupleDelete(catrel, &tup->t_self);
+		ObjectAddress object;
+
+		ObjectAddressSet(object, DataGrantRelationId,
+						 ((Form_pg_datagrant) GETSTRUCT(tup))->oid);
+		add_exact_object_address(&object, objects);
 		found = true;
 	}
 	systable_endscan(scan);
+	table_close(catrel, RowExclusiveLock);
 
 	if (!found)
 		ereport(ERROR,
@@ -188,9 +199,12 @@ pg_drop_data_grant(PG_FUNCTION_ARGS)
 				 errmsg("data grant \"%s\" for table \"%s\" does not exist",
 						NameStr(*name), RelationGetRelationName(rel))));
 
+	/* Removes the rows together with their pg_depend and pg_shdepend rows */
+	performMultipleDeletions(objects, DROP_RESTRICT, 0);
+	free_object_addresses(objects);
+
 	CacheInvalidateRelcache(rel);
 
-	table_close(catrel, RowExclusiveLock);
 	table_close(rel, NoLock);
 
 	PG_RETURN_VOID();
@@ -250,6 +264,10 @@ insert_data_grant_rows(Oid relid, const char *name, char kind,
 	Relation	catrel;
 	Node	   *qual = NULL;
 	NameData	namedata;
+	Bitmapset  *listcols = NULL;
+	Oid			anchoroid = InvalidOid;
+	bool		anchor = false;
+	int			x;
 	ListCell   *lc;
 
 	rel = table_open(relid, AccessExclusiveLock);
@@ -280,12 +298,31 @@ insert_data_grant_rows(Oid relid, const char *name, char kind,
 
 	namestrcpy(&namedata, name);
 
+	/*
+	 * The columns named in the column lists, unioned over the operations.
+	 * They become dependencies of the grant, so dropping them is blocked.
+	 */
+	foreach(lc, privs)
+	{
+		DataGrantPriv *priv = (DataGrantPriv *) lfirst(lc);
+
+		foreach_ptr(char, colname, priv->cols)
+		{
+			AttrNumber	attnum = get_attnum(relid, colname);
+
+			/* invalid names are reported by build_column_array below */
+			if (attnum > 0)
+				listcols = bms_add_member(listcols, attnum);
+		}
+	}
+
 	foreach(lc, privs)
 	{
 		DataGrantPriv *priv = (DataGrantPriv *) lfirst(lc);
 		Datum		values[Natts_pg_datagrant];
 		bool		nulls[Natts_pg_datagrant];
 		HeapTuple	tup;
+		ObjectAddress myself;
 
 		memset(nulls, false, sizeof(nulls));
 		values[Anum_pg_datagrant_oid - 1] =
@@ -313,6 +350,55 @@ insert_data_grant_rows(Oid relid, const char *name, char kind,
 		tup = heap_form_tuple(RelationGetDescr(catrel), values, nulls);
 		CatalogTupleInsert(catrel, tup);
 		heap_freetuple(tup);
+
+		myself.classId = DataGrantRelationId;
+		myself.objectId = DatumGetObjectId(values[Anum_pg_datagrant_oid - 1]);
+		myself.objectSubId = 0;
+
+		if (!anchor)
+		{
+			ObjectAddress target;
+
+			/*
+			 * The first row stands for the whole grant: it carries all the
+			 * dependencies, and the other rows depend on it internally.
+			 */
+			anchor = true;
+			anchoroid = myself.objectId;
+
+			/* the table: dropping it drops the grant */
+			ObjectAddressSet(target, RelationRelationId, relid);
+			recordDependencyOn(&myself, &target, DEPENDENCY_AUTO);
+
+			/* the columns of the column lists */
+			x = -1;
+			while ((x = bms_next_member(listcols, x)) >= 0)
+			{
+				ObjectAddressSubSet(target, RelationRelationId, relid, x);
+				recordDependencyOn(&myself, &target, DEPENDENCY_NORMAL);
+			}
+
+			/* the objects the predicate refers to */
+			if (qual != NULL)
+				recordDependencyOnSingleRelExpr(&myself, qual, relid,
+												DEPENDENCY_NORMAL,
+												DEPENDENCY_NORMAL, false);
+
+			/* the grantee */
+			if (OidIsValid(roleid))
+			{
+				ObjectAddressSet(target, AuthIdRelationId, roleid);
+				recordSharedDependencyOn(&myself, &target,
+										 SHARED_DEPENDENCY_POLICY);
+			}
+		}
+		else
+		{
+			ObjectAddress front;
+
+			ObjectAddressSet(front, DataGrantRelationId, anchoroid);
+			recordDependencyOn(&myself, &front, DEPENDENCY_INTERNAL);
+		}
 	}
 
 	/* Invalidate plans and rewritten queries that depend on the table */
@@ -635,25 +721,87 @@ check_data_grant_owner(Relation rel)
 }
 
 /*
- * RemoveDataGrantsForRelation -- called when a table is dropped
+ * RemoveDataGrantById -- delete one pg_datagrant row, called by the
+ * dependency machinery (doDeletion).  Dropping the anchor row of a grant
+ * also drops the other rows, through their internal dependencies.
  */
 void
-RemoveDataGrantsForRelation(Oid relid)
+RemoveDataGrantById(Oid grantoid)
 {
 	Relation	catrel;
-	ScanKeyData skey;
-	SysScanDesc scan;
 	HeapTuple	tup;
+	Oid			relid;
 
 	catrel = table_open(DataGrantRelationId, RowExclusiveLock);
-	ScanKeyInit(&skey, Anum_pg_datagrant_dgrelid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(relid));
-	scan = systable_beginscan(catrel, DataGrantRelidNameIndexId, true,
-							  NULL, 1, &skey);
-	while (HeapTupleIsValid(tup = systable_getnext(scan)))
-		CatalogTupleDelete(catrel, &tup->t_self);
-	systable_endscan(scan);
+
+	tup = get_catalog_object_by_oid(catrel, Anum_pg_datagrant_oid, grantoid);
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "could not find tuple for data grant %u", grantoid);
+
+	relid = ((Form_pg_datagrant) GETSTRUCT(tup))->dgrelid;
+	CatalogTupleDelete(catrel, &tup->t_self);
+
+	/* Invalidate plans and rewritten queries that depend on the table */
+	CacheInvalidateRelcacheByRelid(relid);
+
 	table_close(catrel, RowExclusiveLock);
+}
+
+/* Does the row's predicate mention this column? */
+typedef struct
+{
+	AttrNumber	attnum;
+	bool		found;
+} predcolumn_context;
+
+static bool
+predcolumn_walker(Node *node, predcolumn_context *ctx)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		if (var->varno == 1 && var->varattno == ctx->attnum)
+		{
+			ctx->found = true;
+			return true;
+		}
+		return false;
+	}
+	return expression_tree_walker(node, predcolumn_walker, ctx);
+}
+
+bool
+DataGrantPredicateUsesColumn(Oid grantoid, AttrNumber attnum)
+{
+	Relation	catrel;
+	HeapTuple	tup;
+	Datum		datum;
+	bool		isnull;
+	bool		result = false;
+
+	catrel = table_open(DataGrantRelationId, AccessShareLock);
+	tup = get_catalog_object_by_oid(catrel, Anum_pg_datagrant_oid, grantoid);
+	if (HeapTupleIsValid(tup))
+	{
+		datum = heap_getattr(tup, Anum_pg_datagrant_dgqual,
+							 RelationGetDescr(catrel), &isnull);
+		if (!isnull)
+		{
+			predcolumn_context ctx;
+
+			ctx.attnum = attnum;
+			ctx.found = false;
+			result = predcolumn_walker(
+				(Node *) stringToNode(TextDatumGetCString(datum)), &ctx);
+			result = ctx.found;
+		}
+	}
+	table_close(catrel, AccessShareLock);
+
+	return result;
 }
 
 /*
