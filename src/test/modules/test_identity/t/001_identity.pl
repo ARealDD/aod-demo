@@ -1,0 +1,640 @@
+# Copyright (c) 2025, PostgreSQL Global Development Group
+
+# Identity context: tokens submitted through the protocol message, their
+# validation, the context built from them, and its lifetime.
+#
+# The scenarios follow the requirements of the identity-context change.
+# Data role DDL and the trusted issuer list are covered by the data_role and
+# trusted_issuer regression tests; this test covers everything that needs a
+# token on a connection.
+
+use strict;
+use warnings FATAL => 'all';
+
+use File::Copy;
+use JSON::PP;
+use PostgreSQL::Test::Cluster;
+use PostgreSQL::Test::Utils;
+use Test::More;
+
+if ($ENV{with_ssl} ne 'openssl')
+{
+	plan skip_all => 'identity tokens require OpenSSL';
+}
+
+my $dir = PostgreSQL::Test::Utils::tempdir;
+my $tokdir = "$dir/tok";
+mkdir $tokdir or die "could not create $tokdir: $!";
+
+# Start the server first: the short-lived token below must not run out
+# while initdb is still working.
+my $node = PostgreSQL::Test::Cluster->new('identity');
+$node->init;
+
+# Trust authentication: the tests log in as several roles, and connect as a
+# data role name to see that the server has no such role.  (On Windows the
+# default setup uses SSPI, which would refuse those users first.)
+open my $hba, '>', $node->data_dir . '/pg_hba.conf'
+  or die "could not write pg_hba.conf: $!";
+print $hba "local all all trust\n" unless $windows_os;
+print $hba "host all all 127.0.0.1/32 trust\n";
+print $hba "host all all ::1/128 trust\n";
+close $hba;
+
+$node->start;
+
+command_ok([ 'identity_test', 'gen', $tokdir ], 'generate keys and tokens');
+
+my $tokens = decode_json(slurp_file("$tokdir/tokens.json"));
+my $issued_at = slurp_file("$tokdir/now");
+$issued_at =~ s/\s+$//;
+
+# Each token is also written to its own file, for the helper's SET command.
+foreach my $name (keys %$tokens)
+{
+	open my $fh, '>', "$tokdir/$name" or die "could not write $name: $!";
+	print $fh $tokens->{$name};
+	close $fh;
+}
+
+# The issuer reads its keys from a local file.  Tests swap the file's content
+# to simulate key rotation and an unreachable key source.
+my $jwks = "$tokdir/current_jwks.json";
+copy("$tokdir/jwks.json", $jwks) or die "copy failed: $!";
+my $jwks_sql = $jwks;
+$jwks_sql =~ s/'/''/g;
+
+$node->safe_psql(
+	'postgres', qq{
+	CREATE DATA ROLE analyst;
+	CREATE DATA ROLE op_agent;
+	CREATE ROLE regress_reader LOGIN;
+	SELECT pg_create_trusted_issuer('https://idp.example.com',
+		'file://$jwks_sql', 'aod', 'roles', 'sub', 3600,
+		ARRAY['sub', 'region']);
+});
+
+# Turn a script into the helper's input.  A line "SET a u" names token files
+# under $tokdir ("-" means no token).
+sub script_input
+{
+	my ($script) = @_;
+	my @lines;
+	foreach my $l (split /\n/, $script)
+	{
+		$l =~ s/^\s+//;
+		next if $l eq '';
+		if ($l =~ /^SET (\S+) (\S+)$/)
+		{
+			my ($a, $u) = ($1, $2);
+			$a = "$tokdir/$a" unless $a eq '-';
+			$u = "$tokdir/$u" unless $u eq '-';
+			$l = "SET $a $u";
+		}
+		push @lines, $l;
+	}
+	return join("\n", @lines) . "\n";
+}
+
+# Run a script through the helper program on a new connection and return its
+# output.
+sub session
+{
+	my ($script, %params) = @_;
+	my $connstr = $node->connstr('postgres');
+	$connstr .= " user=$params{user}" if defined $params{user};
+
+	my $in = script_input($script);
+	my ($out, $err) = ('', '');
+	IPC::Run::run([ 'identity_test', 'client', $connstr ],
+		'<' => \$in, '>' => \$out, '2>' => \$err);
+	$out =~ s/\r//g;
+	return $out;
+}
+
+# An interactive helper session, for tests that change something between two
+# steps on the same connection.
+sub start_session
+{
+	my %s = (in => '', out => '', err => '');
+	$s{h} = IPC::Run::start(
+		[ 'identity_test', 'client', $node->connstr('postgres') ],
+		'<' => \$s{in}, '>' => \$s{out}, '2>' => \$s{err});
+	return \%s;
+}
+
+# Send a script and wait until the output matches $until.
+sub step
+{
+	my ($s, $script, $until) = @_;
+	$s->{in} .= script_input($script);
+	$s->{h}->pump until $s->{out} =~ $until;
+	$s->{out} =~ s/\r//g;
+}
+
+sub finish_session
+{
+	my ($s, $script) = @_;
+	$s->{in} .= script_input($script) if defined $script;
+	$s->{h}->finish;
+	$s->{out} =~ s/\r//g;
+	return $s->{out};
+}
+
+# safe_psql, with line ends normalized.
+sub sql
+{
+	my $r = $node->safe_psql(@_);
+	$r =~ s/\r//g;
+	return $r;
+}
+
+# The text of token "name", for a conninfo keyword.
+sub tok { return $tokens->{ $_[0] }; }
+
+my $info = 'SELECT content_id, issuer, subject, roles, claims FROM pg_context_info()';
+my $id_only = 'SELECT content_id FROM pg_context_info()';
+my ($out, $stdout, $stderr, $ret, $log_offset);
+
+###########################################################################
+# Requirement: token expiry.  This runs first: the token is short-lived.
+###########################################################################
+
+# access_short expires 20 seconds after issue (SHORT_LIFETIME in the
+# helper); the end user token outlives it, so the context ends with the
+# access token.
+my $wait = $issued_at + 20 - time() + 1;
+if ($wait > 21)
+{
+	BAIL_OUT('the short-lived token was issued in the future');
+}
+if ($wait < 2)
+{
+	fail('the test ran too slowly to check expiry inside a transaction');
+}
+else
+{
+	$out = session(
+		qq{
+		SET access_short user
+		SQL BEGIN
+		SQL SELECT subject FROM pg_context_info()
+		SLEEP $wait
+		SQL SELECT subject FROM pg_context_info()
+		SQL ROLLBACK
+		SQL SELECT 1
+	});
+	like($out,
+		qr/RES TUPLES 1\nROW wang\nSLEPT\nRES FATAL\nERR .*identity token has expired\n/,
+		'a statement after the earliest exp in a transaction is refused');
+	like($out,
+		qr/identity token has expired\nRES COMMAND 0\nRES FATAL\nERR .*identity token has expired\n$/,
+		'ROLLBACK still runs, and a new transaction with the expired token is refused'
+	);
+}
+
+###########################################################################
+# Requirement: tokens are submitted only through the protocol.
+###########################################################################
+
+($ret, $stdout, $stderr) =
+  $node->psql('postgres', "SET identity_token = 'x'");
+like($stderr, qr/unrecognized configuration parameter "identity_token"/,
+	'SQL cannot set identity_token');
+
+($ret, $stdout, $stderr) =
+  $node->psql('postgres', "SELECT pg_set_identity('x')");
+like($stderr, qr/function pg_set_identity\(unknown\) does not exist/,
+	'there is no SQL function to set the identity');
+
+# Two tokens submitted through the message: the transaction has a context.
+$out = session(
+	qq{
+	SET access user
+	SQL $info
+});
+like($out,
+	qr/^SET 1\nRES TUPLES 1\nROW [0-9a-f]{32}\|https:\/\/idp\.example\.com\|wang\|\{analyst,op_agent\}\|/m,
+	'two tokens give the transaction a context');
+
+# An empty submission clears the tokens.
+$out = session(
+	qq{
+	SET access user
+	SQL $id_only
+	SET - -
+	SQL $id_only
+});
+like($out, qr/RES TUPLES 1\n.*SET 1\nRES TUPLES 0\n$/s,
+	'an empty submission clears the context');
+
+# The libpq connection keywords send the message right after connecting.
+$out = sql(
+	'postgres', 'SELECT subject FROM pg_context_info()',
+	connstr => $node->connstr('postgres')
+	  . ' identity_token='
+	  . tok('access')
+	  . ' end_user_token='
+	  . tok('user'));
+is($out, 'wang',
+	'identity_token and end_user_token keywords establish a context');
+
+###########################################################################
+# Requirement: viewing the current context.
+###########################################################################
+
+$out = session(
+	qq{
+	SET - user
+	SQL SELECT issuer, subject, roles, claims->>'region' FROM pg_context_info()
+},
+	user => 'regress_reader');
+like($out,
+	qr/RES TUPLES 1\nROW https:\/\/idp\.example\.com\|wang\|\{op_agent\}\|east\n/,
+	'pg_context_info shows the context, also to a non-superuser');
+
+$out = session(qq{
+	SQL $info
+});
+like($out, qr/^CONN ok\nRES TUPLES 0\n$/,
+	'no tokens: pg_context_info returns no row');
+
+###########################################################################
+# Requirement: end users and applications are not database objects.
+###########################################################################
+
+$out = session(
+	qq{
+	SET access user
+	SQL SELECT count(*) FROM pg_roles WHERE rolname IN ('wang', 'crm')
+	SQL SELECT count(*) FROM pg_data_roles WHERE drname IN ('wang', 'crm')
+});
+like($out, qr/RES TUPLES 1\nROW 0\nRES TUPLES 1\nROW 0\n$/,
+	'establishing a context adds no role for the end user or the application');
+
+###########################################################################
+# Requirement: data roles cannot be used to log in.
+###########################################################################
+
+($ret, $stdout, $stderr) = $node->psql('postgres', 'SELECT 1',
+	connstr => $node->connstr('postgres') . ' user=analyst');
+isnt($ret, 0, 'cannot connect as a data role');
+like($stderr, qr/role "analyst" does not exist/,
+	'login as a data role reports a missing role');
+
+###########################################################################
+# Requirement: token validation; failures end the connection.
+###########################################################################
+
+my $bad_roles = qr/role claim "roles" is missing or not a non-empty string array/;
+my %reject = (
+	badsig => qr/token signature does not verify/,
+	untrusted_iss =>
+	  qr/issuer "https:\/\/untrusted\.example\.com" is not trusted/,
+	expired => qr/token has expired/,
+	no_iat => qr/token has no iat/,
+	long_life => qr/token lifetime exceeds the limit/,
+	aud_mismatch => qr/access token audience does not match/,
+	aud_missing => qr/access token audience does not match/,
+	empty_roles => $bad_roles,
+	no_roles => $bad_roles,
+	roles_not_array => $bad_roles,
+	unknown_role => qr/names data role "nosuchrole" which does not exist/,
+	user_no_sub => qr/token has no "sub" claim/,);
+
+foreach my $name (sort keys %reject)
+{
+	$log_offset = -s $node->logfile;
+	my $set = $name eq 'user_no_sub' ? "SET - $name" : "SET $name -";
+	$out = session(
+		qq{
+		$set
+		SQL SELECT 1
+	});
+	like($out, qr/^SET 0\nERR .*$reject{$name}.*\nDEAD\n$/m,
+		"token $name: rejected with the reason, connection ended");
+	ok($node->log_contains($reject{$name}, $log_offset),
+		"token $name: reason is logged");
+}
+
+# After a rejected token, a new connection without tokens works normally.
+$out = session(qq{
+	SQL SELECT 1
+});
+like($out, qr/^CONN ok\nRES TUPLES 1\nROW 1\n$/,
+	'reconnecting without tokens works');
+
+# A rejected token in a connection keyword fails the connection itself.
+($ret, $stdout, $stderr) = $node->psql('postgres', 'SELECT 1',
+	connstr => $node->connstr('postgres') . ' identity_token=' . tok('badsig'));
+isnt($ret, 0, 'a rejected token in identity_token fails the connection');
+like($stderr, qr/token signature does not verify/,
+	'a rejected token in identity_token: the reason is reported');
+
+# The end user token's audience is not checked.
+$out = session(
+	qq{
+	SET access user_aud_other
+	SQL SELECT subject FROM pg_context_info()
+});
+like($out, qr/SET 1\nRES TUPLES 1\nROW wang\n$/,
+	'end user token audience is not checked');
+
+###########################################################################
+# Requirement: effective token and enabled data roles.
+###########################################################################
+
+$out = session(
+	qq{
+	SET access user
+	SQL SELECT roles FROM pg_context_info()
+});
+like($out, qr/ROW \{analyst,op_agent\}\n$/,
+	'roles are the union of both tokens');
+
+$out = session(
+	qq{
+	SET access_roles_other -
+	SQL SELECT issuer, subject, roles FROM pg_context_info()
+});
+like($out, qr/ROW https:\/\/idp\.example\.com\|wang\|\{op_agent\}\n$/,
+	'access token only: it is the effective token');
+
+###########################################################################
+# Requirement: context content.
+###########################################################################
+
+# Only the claims in the issuer's list: the access token also has aud,
+# client_id, roles, iat and exp.
+$out = session(
+	qq{
+	SET access -
+	SQL SELECT claims FROM pg_context_info()
+});
+like($out, qr/ROW \{"sub": "wang", "region": "east"\}\n$/,
+	'claims outside the issuer list are not part of the context');
+
+# The application (access token iss and client_id) is part of the content:
+# the same effective token with and without an access token gives different
+# content IDs.
+my ($with_app) = session(
+	qq{
+	SET access user
+	SQL $id_only
+}) =~ /ROW ([0-9a-f]{32})/;
+my ($without_app) = session(
+	qq{
+	SET - user
+	SQL $id_only
+}) =~ /ROW ([0-9a-f]{32})/;
+ok( defined $with_app && defined $without_app && $with_app ne $without_app,
+	'the application is part of the context content');
+
+###########################################################################
+# Requirement: content ID.
+###########################################################################
+
+my ($id_access) = session(
+	qq{
+	SET access -
+	SQL $id_only
+}) =~ /ROW ([0-9a-f]{32})/;
+ok(defined $id_access, 'a context has a content ID');
+
+my ($id_reordered) = session(
+	qq{
+	SET access_reordered -
+	SQL $id_only
+}) =~ /ROW ([0-9a-f]{32})/;
+is($id_reordered, $id_access, 'claim order does not change the content ID');
+
+my ($id_other_roles) = session(
+	qq{
+	SET access_roles_other -
+	SQL $id_only
+}) =~ /ROW ([0-9a-f]{32})/;
+isnt($id_other_roles, $id_access,
+	'different roles give a different content ID');
+
+$node->restart;
+my ($id_after_restart) = session(
+	qq{
+	SET access -
+	SQL $id_only
+}) =~ /ROW ([0-9a-f]{32})/;
+is($id_after_restart, $id_access, 'the content ID survives a restart');
+
+###########################################################################
+# Requirement: context content is append-only.
+###########################################################################
+
+my $rows_sql =
+  "SELECT string_agg(oid::text || ':' || xmin::text, ',' ORDER BY oid) FROM pg_context WHERE ctxid = '$id_access'";
+my $before = sql('postgres', $rows_sql);
+$out = session(
+	qq{
+	SET access -
+	SQL $id_only
+	SQL $id_only
+});
+like($out, qr/ROW $id_access\nRES TUPLES 1\nROW $id_access\n$/,
+	'the same content in two transactions has the same content ID');
+my $after = sql('postgres', $rows_sql);
+like($after, qr/^\Q$before\E,/,
+	'existing content rows are kept unchanged, new rows appended');
+
+my $leak = sql('postgres',
+	"SELECT count(*) FROM pg_context WHERE pg_context::text LIKE '%eyJ%'");
+is($leak, '0', 'raw tokens are not stored');
+
+###########################################################################
+# Requirement: the context is bound to a transaction.
+###########################################################################
+
+$out = session(
+	qq{
+	SET access -
+	SQL BEGIN
+	SQL $id_only
+	SQL COMMIT
+	SQL SELECT count(*) FROM pg_context_info() WHERE false
+	SQL $id_only
+});
+like($out,
+	qr/RES COMMAND 0\nRES TUPLES 1\nROW $id_access\nRES COMMAND 0\nRES TUPLES 1\nROW 0\nRES TUPLES 1\nROW $id_access\n$/,
+	'the context lasts for the transaction, and each new transaction has it again'
+);
+
+$out = session(
+	qq{
+	SET access -
+	SQL DISCARD ALL
+	SQL $id_only
+});
+like($out, qr/RES COMMAND 0\nRES TUPLES 0\n$/,
+	'DISCARD ALL clears the tokens');
+
+$out = session(
+	qq{
+	SET access -
+	SQL BEGIN
+	SET access_roles_other -
+	SQL $id_only
+	SQL ROLLBACK
+	SQL $id_only
+});
+like($out,
+	qr/SET 0\nERR identity tokens cannot be changed inside a transaction block\nRES TUPLES 1\nROW $id_access\n/,
+	'submitting tokens inside a transaction block is an error, and the transaction goes on'
+);
+like($out, qr/RES COMMAND 0\nRES TUPLES 1\nROW $id_access\n$/,
+	'the context is unchanged after the refused submission');
+
+###########################################################################
+# Requirement: public key fetch and cache.  The key file is swapped below.
+###########################################################################
+
+# Cache hit: load k1 into the backend's cache, make the key source
+# unavailable, then submit another k1 token on the same connection.
+{
+	my $s = start_session();
+	step($s, qq{
+		SET access -
+		SQL SELECT 'loaded'
+	}, qr/ROW loaded\n/);
+	rename($jwks, "$jwks.away") or die "rename failed: $!";
+	step($s, qq{
+		SET access_reordered -
+		SQL SELECT subject FROM pg_context_info()
+	}, qr/ROW wang\n|DEAD\n/);
+	like($s->{out}, qr/ROW loaded\nSET 1\nRES TUPLES 1\nROW wang\n$/,
+		'cache hit: token accepted without fetching the key set');
+
+	# A kid that is not cached needs a fetch, which fails.
+	$out = finish_session($s, qq{
+		SET access_k2 -
+		SQL SELECT 1
+	});
+	like($out, qr/SET 0\nERR .*could not open public key file.*\nDEAD\n$/,
+		'fetch failure: the token is rejected');
+	rename("$jwks.away", $jwks) or die "rename failed: $!";
+}
+
+# After a failed fetch, keys fetched earlier are not used: a k1 token needs
+# the key source again.
+rename($jwks, "$jwks.away") or die "rename failed: $!";
+$out = session(qq{
+	SET access -
+	SQL SELECT 1
+});
+like($out, qr/SET 0\nERR .*could not open public key file.*\nDEAD\n$/,
+	'while the key source is unavailable, a k1 token is rejected too');
+rename("$jwks.away", $jwks) or die "rename failed: $!";
+
+# A key set that does not contain the kid rejects the token.
+$out = session(qq{
+	SET access_k2 -
+	SQL SELECT 1
+});
+like($out,
+	qr/SET 0\nERR .*public key "k2" of issuer "https:\/\/idp\.example\.com" was not found.*\nDEAD\n$/,
+	'kid missing from the key set: rejected');
+
+# Key rotation: a miss fetches the key set again, which now has k2.
+{
+	my $s = start_session();
+	step($s, qq{
+		SET access -
+		SQL SELECT 'loaded'
+	}, qr/ROW loaded\n/);
+	copy("$tokdir/jwks_k2.json", $jwks) or die "copy failed: $!";
+	$out = finish_session($s, qq{
+		SET access_k2 -
+		SQL SELECT subject FROM pg_context_info()
+	});
+	like($out, qr/ROW loaded\nSET 1\nRES TUPLES 1\nROW wang\n$/,
+		'cache miss: the key set is fetched again and the token accepted');
+	copy("$tokdir/jwks.json", $jwks) or die "copy failed: $!";
+}
+
+###########################################################################
+# Requirement: removing an issuer rejects its tokens.
+###########################################################################
+
+{
+	my $s = start_session();
+	step($s, qq{
+		SET access -
+		SQL SELECT 'loaded'
+	}, qr/ROW loaded\n/);
+	$node->safe_psql('postgres',
+		"SELECT pg_drop_trusted_issuer('https://idp.example.com')");
+	$out = finish_session($s, qq{
+		SET access -
+		SQL SELECT 1
+	});
+	like($out,
+		qr/ROW loaded\nSET 0\nERR .*issuer "https:\/\/idp\.example\.com" is not trusted.*\nDEAD\n$/,
+		'after the issuer is removed, its token is rejected on a connection that cached its key'
+	);
+	$node->safe_psql(
+		'postgres', qq{
+		SELECT pg_create_trusted_issuer('https://idp.example.com',
+			'file://$jwks_sql', 'aod', 'roles', 'sub', 3600,
+			ARRAY['sub', 'region']);
+	});
+}
+
+###########################################################################
+# Requirement: the context does not change authorization.
+###########################################################################
+
+$node->safe_psql(
+	'postgres', q{
+	CREATE TABLE id_dg (id int, region text, note text);
+	INSERT INTO id_dg VALUES (1, 'east', 'n1'), (2, 'west', 'n2'), (3, 'east', NULL);
+	GRANT SELECT ON id_dg TO regress_reader;
+	CREATE DATA GRANT id_dg_east AS SELECT (id, region) ON id_dg
+		WHERE (region = 'east') TO regress_reader;
+	ALTER TABLE id_dg SET (data_grants_only = on);
+	CREATE ROLE regress_none LOGIN;
+	GRANT SELECT ON id_dg TO regress_none;
+});
+
+my $query = 'SELECT id, region, note FROM id_dg ORDER BY id';
+my $plain = session(
+	qq{
+	SQL $query
+},
+	user => 'regress_reader');
+my $with_tokens = session(
+	qq{
+	SET access user
+	SQL $query
+},
+	user => 'regress_reader');
+is($plain, "CONN ok\nRES TUPLES 2\nROW 1|east|\nROW 3|east|\n",
+	'the data grant decides the rows and cells');
+like($with_tokens, qr/^SET 1\n/m, 'the tokens were accepted');
+$with_tokens =~ s/^SET 1\n//m;
+is($with_tokens, $plain,
+	'with and without a context, the query returns the same rows and values');
+
+# The context names data roles analyst and op_agent, which have no data
+# grants: they do not widen what the role sees.
+my $none_plain = session(
+	qq{
+	SQL $query
+},
+	user => 'regress_none');
+my $none_ctx = session(
+	qq{
+	SET access user
+	SQL $query
+},
+	user => 'regress_none');
+$none_ctx =~ s/^SET 1\n//m;
+is($none_ctx, $none_plain, 'roles in the context do not widen access');
+
+$node->stop;
+done_testing();

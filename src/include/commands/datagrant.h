@@ -27,6 +27,8 @@ typedef struct DataGrantEntry
 
 extern void CreateDataGrant(CreateDataGrantStmt *stmt);
 extern void DropDataGrant(DropDataGrantStmt *stmt);
+extern void CreateDataRole(CreateDataRoleStmt *stmt);
+extern void DropDataRole(DropDataRoleStmt *stmt);
 extern bool DataGrantsEnforced(Relation rel, Oid user_id);
 extern List *GetDataGrantsForUser(Relation rel, Oid user_id);
 extern void RemoveDataGrantById(Oid grantoid);

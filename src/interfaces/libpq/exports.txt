@@ -209,4 +209,5 @@ PQsetAuthDataHook         206
 PQgetAuthDataHook         207
 PQdefaultAuthDataHook     208
 PQfullProtocolVersion     209
+PQsetIdentity             211
 appendPQExpBufferVA       210

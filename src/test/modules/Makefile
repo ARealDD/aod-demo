@@ -54,9 +54,9 @@ ALWAYS_SUBDIRS += injection_points gin typcache
 endif
 
 ifeq ($(with_ssl),openssl)
-SUBDIRS += ssl_passphrase_callback
+SUBDIRS += ssl_passphrase_callback test_identity
 else
-ALWAYS_SUBDIRS += ssl_passphrase_callback
+ALWAYS_SUBDIRS += ssl_passphrase_callback test_identity
 endif
 
 # Test runs an LDAP server, so only run if ldap is in PG_TEST_EXTRA

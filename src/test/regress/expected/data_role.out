@@ -1,0 +1,79 @@
+--
+-- DATA ROLE
+-- Identity primitives: data roles are independent objects.
+--
+-- A data role and a database role may share a name without either affecting
+-- the other.
+CREATE ROLE regress_id_role;
+CREATE DATA ROLE regress_id_role;
+SELECT drname FROM pg_data_roles WHERE drname = 'regress_id_role';
+     drname      
+-----------------
+ regress_id_role
+(1 row)
+
+SELECT rolname FROM pg_roles WHERE rolname = 'regress_id_role';
+     rolname     
+-----------------
+ regress_id_role
+(1 row)
+
+-- Names are unique within the data role naming space.
+CREATE DATA ROLE regress_id_role;
+ERROR:  data role "regress_id_role" already exists
+-- A data role that has no database role of the same name is not a login
+-- principal and cannot be granted or own objects.
+CREATE DATA ROLE regress_id_only;
+SELECT count(*) FROM pg_roles WHERE rolname = 'regress_id_only';
+ count 
+-------
+     0
+(1 row)
+
+SET ROLE regress_id_only;
+ERROR:  role "regress_id_only" does not exist
+RESET ROLE;
+GRANT regress_id_only TO regress_id_role;
+ERROR:  role "regress_id_only" does not exist
+CREATE TABLE id_owner_test (a int);
+ALTER TABLE id_owner_test OWNER TO regress_id_only;
+ERROR:  role "regress_id_only" does not exist
+DROP TABLE id_owner_test;
+-- The view is readable by every user.
+CREATE ROLE regress_id_reader;
+SET ROLE regress_id_reader;
+SELECT count(*) FROM pg_data_roles WHERE drname LIKE 'regress_id%';
+ count 
+-------
+     2
+(1 row)
+
+RESET ROLE;
+-- Creating and dropping data roles requires a superuser.
+SET ROLE regress_id_reader;
+CREATE DATA ROLE regress_id_nope;
+ERROR:  permission denied to create data role "regress_id_nope"
+DROP DATA ROLE regress_id_role;
+ERROR:  permission denied to drop data roles
+RESET ROLE;
+-- DROP DATA ROLE errors on a missing name unless IF EXISTS is given.
+DROP DATA ROLE regress_id_only;
+SELECT count(*) FROM pg_data_roles WHERE drname LIKE 'regress_id%';
+ count 
+-------
+     1
+(1 row)
+
+DROP DATA ROLE regress_id_only;
+ERROR:  data role "regress_id_only" does not exist
+DROP DATA ROLE IF EXISTS regress_id_only;
+NOTICE:  data role "regress_id_only" does not exist, skipping
+-- There is no statement that creates an end user as a database object.
+CREATE END USER wang;
+ERROR:  syntax error at or near "END"
+LINE 1: CREATE END USER wang;
+               ^
+-- Clean up.
+DROP DATA ROLE regress_id_role;
+DROP ROLE regress_id_reader;
+DROP ROLE regress_id_role;

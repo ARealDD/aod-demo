@@ -3107,6 +3107,28 @@ typedef struct DropDataGrantStmt
 } DropDataGrantStmt;
 
 /*----------------------
+ *		CREATE DATA ROLE statement
+ *----------------------
+ */
+typedef struct CreateDataRoleStmt
+{
+	NodeTag		type;
+	bool		replace;		/* OR REPLACE (rejected by the command) */
+	char	   *datarolename;	/* name of the data role */
+} CreateDataRoleStmt;
+
+/*----------------------
+ *		DROP DATA ROLE statement
+ *----------------------
+ */
+typedef struct DropDataRoleStmt
+{
+	NodeTag		type;
+	List	   *roles;			/* List of String data role names */
+	bool		missing_ok;		/* IF EXISTS */
+} DropDataRoleStmt;
+
+/*----------------------
  *		Alter POLICY Statement
  *----------------------
  */

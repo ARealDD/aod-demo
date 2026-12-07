@@ -1369,6 +1369,9 @@ pg_data_grants| SELECT d.oid,
    FROM ((pg_datagrant d
      JOIN pg_class c ON ((c.oid = d.dgrelid)))
      LEFT JOIN pg_namespace n ON ((n.oid = c.relnamespace)));
+pg_data_roles| SELECT drname,
+    oid
+   FROM pg_datarole;
 pg_file_settings| SELECT sourcefile,
     sourceline,
     seqno,
@@ -2708,6 +2711,15 @@ pg_timezone_names| SELECT name,
     utc_offset,
     is_dst
    FROM pg_timezone_names() pg_timezone_names(name, abbrev, utc_offset, is_dst);
+pg_trusted_issuers| SELECT iss,
+    jwks_uri,
+    aud,
+    role_claim,
+    user_claim,
+    claims AS included_claims,
+    maxtokenlifetime AS max_token_lifetime,
+    oid
+   FROM pg_trusted_issuer;
 pg_user| SELECT usename,
     usesysid,
     usecreatedb,

@@ -41,6 +41,7 @@ OBJS = \
 	extension.o \
 	foreigncmds.o \
 	functioncmds.o \
+	identity.o \
 	indexcmds.o \
 	lockcmds.o \
 	matview.o \

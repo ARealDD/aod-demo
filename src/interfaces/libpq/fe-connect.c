@@ -214,6 +214,14 @@ static const internalPQconninfoOption PQconninfoOptions[] = {
 		"Database-Password-File", "", 64,
 	offsetof(struct pg_conn, pgpassfile)},
 
+	{"identity_token", "PGIDENTITYTOKEN", NULL, NULL,
+		"Identity-Token", "", 64,
+	offsetof(struct pg_conn, identity_token)},
+
+	{"end_user_token", "PGENDUSERTOKEN", NULL, NULL,
+		"End-User-Token", "", 64,
+	offsetof(struct pg_conn, end_user_token)},
+
 	{"channel_binding", "PGCHANNELBINDING", DefaultChannelBinding, NULL,
 		"Channel-Binding", "", 8,	/* sizeof("require") == 8 */
 	offsetof(struct pg_conn, channel_binding)},
@@ -498,6 +506,7 @@ static int	parseServiceFile(const char *serviceFile,
 							 PQExpBuffer errorMessage,
 							 bool *group_found);
 static char *pwdfMatchesString(char *buf, const char *token);
+static int	sendIdentityMessage(PGconn *conn);
 static char *passwordFromFile(const char *hostname, const char *port, const char *dbname,
 							  const char *username, const char *pgpassfile);
 static void pgpassfileWarning(PGconn *conn);
@@ -772,6 +781,71 @@ PQconnectdbParams(const char *const *keywords,
 		(void) pqConnectDBComplete(conn);
 
 	return conn;
+}
+
+/*
+ *		PQsetIdentity
+ *
+ * Submit a new identity to an established connection.  A NULL token clears
+ * that token; submitting two NULLs (or two empty strings) clears both and
+ * returns the connection to the no-context form.
+ *
+ * The call waits for the server's answer.  Returns 1 on success, 0 on
+ * failure, with the reason in PQerrorMessage().  Tokens cannot be changed
+ * while a query is in progress or inside a transaction block: such a call
+ * fails without contacting the server and leaves the connection and its
+ * tokens as they were.  If the server rejects the tokens it ends the
+ * connection, since it does not accept a half-applied identity.
+ */
+int
+PQsetIdentity(PGconn *conn, const char *access_token, const char *end_user_token)
+{
+	char	   *atoken = NULL;
+	char	   *utoken = NULL;
+
+	if (!conn || conn->status != CONNECTION_OK)
+		return 0;
+
+	pqClearConnErrorState(conn);
+
+	if (conn->asyncStatus != PGASYNC_IDLE ||
+		conn->pipelineStatus != PQ_PIPELINE_OFF)
+	{
+		libpq_append_conn_error(conn, "identity tokens cannot be changed while a query is in progress");
+		return 0;
+	}
+	if (conn->xactStatus != PQTRANS_IDLE)
+	{
+		libpq_append_conn_error(conn, "identity tokens cannot be changed inside a transaction block");
+		return 0;
+	}
+
+	if (access_token)
+	{
+		atoken = strdup(access_token);
+		if (!atoken)
+		{
+			libpq_append_conn_error(conn, "out of memory");
+			return 0;
+		}
+	}
+	if (end_user_token)
+	{
+		utoken = strdup(end_user_token);
+		if (!utoken)
+		{
+			free(atoken);
+			libpq_append_conn_error(conn, "out of memory");
+			return 0;
+		}
+	}
+
+	free(conn->identity_token);
+	free(conn->end_user_token);
+	conn->identity_token = atoken;
+	conn->end_user_token = utoken;
+
+	return sendIdentityMessage(conn);
 }
 
 /*
@@ -2830,6 +2904,10 @@ pqConnectDBComplete(PGconn *conn)
 		switch (flag)
 		{
 			case PGRES_POLLING_OK:
+				if (!conn->cancelRequest &&
+					(conn->identity_token || conn->end_user_token) &&
+					!sendIdentityMessage(conn))
+					return 0;
 				return 1;		/* success! */
 
 			case PGRES_POLLING_READING:
@@ -5210,6 +5288,59 @@ release_conn_addrinfo(PGconn *conn)
 		free(conn->addr);
 		conn->addr = NULL;
 	}
+}
+
+/*
+ * sendIdentityMessage
+ *	 - Send the connection's identity tokens and wait for the answer.
+ *
+ * The server answers with ReadyForQuery, preceded by ErrorResponse if it
+ * refuses the message.  Rejected tokens end the connection on the server
+ * side.  Returns 1 on success, 0 on failure; on a send failure the
+ * connection is marked bad.
+ */
+static int
+sendIdentityMessage(PGconn *conn)
+{
+	const char *atoken = conn->identity_token;
+	const char *utoken = conn->end_user_token;
+	size_t		alen = atoken ? strlen(atoken) : 0;
+	size_t		ulen = utoken ? strlen(utoken) : 0;
+	PGresult   *res;
+	bool		ok = true;
+
+	if (alen > INT_MAX || ulen > INT_MAX)
+	{
+		libpq_append_conn_error(conn, "identity token is too long");
+		return 0;
+	}
+
+	if (pqPutMsgStart(PqMsg_SetIdentity, conn) == EOF ||
+		pqPutInt((int) alen, 4, conn) == EOF ||
+		(alen > 0 && pqPutnchar(atoken, alen, conn) == EOF) ||
+		pqPutInt((int) ulen, 4, conn) == EOF ||
+		(ulen > 0 && pqPutnchar(utoken, ulen, conn) == EOF) ||
+		pqPutMsgEnd(conn) == EOF ||
+		pqFlush(conn) < 0)
+	{
+		libpq_append_conn_error(conn, "could not send identity tokens");
+		conn->status = CONNECTION_BAD;
+		return 0;
+	}
+
+	/*
+	 * Collect the answer like a query result: an error, if any, and then
+	 * ReadyForQuery.  The error text stays in conn->errorMessage.
+	 */
+	conn->asyncStatus = PGASYNC_BUSY;
+	while ((res = PQgetResult(conn)) != NULL)
+	{
+		if (PQresultStatus(res) != PGRES_COMMAND_OK)
+			ok = false;
+		PQclear(res);
+	}
+
+	return ok && conn->status == CONNECTION_OK;
 }
 
 /*

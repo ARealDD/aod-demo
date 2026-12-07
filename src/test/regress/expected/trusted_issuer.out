@@ -1,0 +1,94 @@
+--
+-- TRUSTED ISSUER
+-- Registration, modification and removal of trusted issuers.
+--
+-- Register and view.
+SELECT pg_create_trusted_issuer('https://idp.example.com',
+       'https://idp.example.com/jwks', 'aod', 'roles', 'sub', 3600,
+       ARRAY['sub', 'department', 'region']);
+ pg_create_trusted_issuer 
+--------------------------
+ 
+(1 row)
+
+SELECT iss, jwks_uri, aud, role_claim, user_claim,
+       included_claims, max_token_lifetime
+  FROM pg_trusted_issuers;
+           iss           |           jwks_uri           | aud | role_claim | user_claim |     included_claims     | max_token_lifetime 
+-------------------------+------------------------------+-----+------------+------------+-------------------------+--------------------
+ https://idp.example.com | https://idp.example.com/jwks | aod | roles      | sub        | {sub,department,region} |               3600
+(1 row)
+
+-- The user identity claim must be part of the claim list.
+SELECT pg_create_trusted_issuer('https://idp2.example.com',
+       'https://idp2.example.com/jwks', 'aod', 'roles', 'sub', 3600,
+       ARRAY['department', 'region']);
+ERROR:  user identifier claim "sub" must be included in the claim list
+SELECT count(*) FROM pg_trusted_issuers;
+ count 
+-------
+     1
+(1 row)
+
+-- iss is unique.
+SELECT pg_create_trusted_issuer('https://idp.example.com',
+       'https://idp.example.com/jwks', 'aod', 'roles', 'sub', 3600,
+       ARRAY['sub']);
+ERROR:  trusted issuer "https://idp.example.com" already exists
+-- Update and remove.
+SELECT pg_alter_trusted_issuer('https://idp.example.com',
+       'https://idp.example.com/jwks2', 'aod2', 'roles', 'sub', 1800,
+       ARRAY['sub', 'region']);
+ pg_alter_trusted_issuer 
+-------------------------
+ 
+(1 row)
+
+SELECT iss, jwks_uri, aud, included_claims, max_token_lifetime
+  FROM pg_trusted_issuers;
+           iss           |           jwks_uri            | aud  | included_claims | max_token_lifetime 
+-------------------------+-------------------------------+------+-----------------+--------------------
+ https://idp.example.com | https://idp.example.com/jwks2 | aod2 | {sub,region}    |               1800
+(1 row)
+
+-- Only superusers may manage the list.
+CREATE ROLE regress_ti_reader;
+SET ROLE regress_ti_reader;
+SELECT count(*) FROM pg_trusted_issuers;
+ count 
+-------
+     1
+(1 row)
+
+SELECT pg_create_trusted_issuer('https://idp3.example.com',
+       'https://idp3.example.com/jwks', 'aod', 'roles', 'sub', 3600,
+       ARRAY['sub']);
+ERROR:  permission denied to manage trusted issuers
+SELECT pg_alter_trusted_issuer('https://idp.example.com',
+       'https://idp.example.com/jwks2', 'aod2', 'roles', 'sub', 1800,
+       ARRAY['sub', 'region']);
+ERROR:  permission denied to manage trusted issuers
+SELECT pg_drop_trusted_issuer('https://idp.example.com');
+ERROR:  permission denied to manage trusted issuers
+RESET ROLE;
+SELECT count(*) FROM pg_trusted_issuers;
+ count 
+-------
+     1
+(1 row)
+
+DROP ROLE regress_ti_reader;
+SELECT pg_drop_trusted_issuer('https://idp.example.com');
+ pg_drop_trusted_issuer 
+------------------------
+ 
+(1 row)
+
+SELECT count(*) FROM pg_trusted_issuers;
+ count 
+-------
+     0
+(1 row)
+
+SELECT pg_drop_trusted_issuer('https://idp.example.com');
+ERROR:  trusted issuer "https://idp.example.com" does not exist

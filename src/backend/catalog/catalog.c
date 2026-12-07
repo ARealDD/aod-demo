@@ -40,6 +40,7 @@
 #include "catalog/pg_shseclabel.h"
 #include "catalog/pg_subscription.h"
 #include "catalog/pg_tablespace.h"
+#include "catalog/pg_trusted_issuer.h"
 #include "catalog/pg_type.h"
 #include "miscadmin.h"
 #include "utils/fmgroids.h"
@@ -161,6 +162,7 @@ IsCatalogTextUniqueIndexOid(Oid relid)
 		case ReplicationOriginNameIndex:
 		case SecLabelObjectIndexId:
 		case SharedSecLabelObjectIndexId:
+		case TrustedIssuerIssIndexId:
 			return true;
 	}
 	return false;

@@ -67,6 +67,8 @@ CATALOG_HEADERS := \
 	pg_foreign_table.h \
 	pg_policy.h \
 	pg_datagrant.h \
+	pg_datarole.h \
+	pg_trusted_issuer.h \
 	pg_replication_origin.h \
 	pg_default_acl.h \
 	pg_init_privs.h \

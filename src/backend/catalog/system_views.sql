@@ -32,6 +32,24 @@ CREATE VIEW pg_roles AS
     FROM pg_authid LEFT JOIN pg_db_role_setting s
     ON (pg_authid.oid = setrole AND setdatabase = 0);
 
+CREATE VIEW pg_data_roles AS
+    SELECT
+        drname,
+        oid
+    FROM pg_datarole;
+
+CREATE VIEW pg_trusted_issuers AS
+    SELECT
+        iss,
+        jwks_uri,
+        aud,
+        role_claim,
+        user_claim,
+        claims AS included_claims,
+        maxtokenlifetime AS max_token_lifetime,
+        oid
+    FROM pg_trusted_issuer;
+
 CREATE VIEW pg_shadow AS
     SELECT
         rolname AS usename,

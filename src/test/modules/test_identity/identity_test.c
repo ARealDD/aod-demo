@@ -1,0 +1,574 @@
+/*-------------------------------------------------------------------------
+ *
+ * identity_test.c
+ *	  Helper program for the identity context tests.
+ *
+ * Two modes:
+ *
+ * "identity_test gen <dir>" generates an RSA key pair and writes to <dir>:
+ *	 jwks.json		 key set with k1
+ *	 jwks_k2.json	 key set with k1 and k2
+ *	 now			 the time the tokens were issued (Unix epoch)
+ *	 tokens.json	 a map from a scenario name to a signed token
+ *
+ * "identity_test client <conninfo>" reads commands from stdin and prints
+ * results, so that a test can change the connection's tokens outside SQL
+ * (the dedicated protocol message has no SQL equivalent).  Commands:
+ *
+ *	 SQL <text>					execute a statement
+ *	 SET <access-file|-> <user-file|->	submit or clear tokens
+ *	 SLEEP <seconds>				wait
+ *
+ * Output lines are CONN, SET, RES, ROW, ERR.
+ *
+ * -------------------------------------------------------------------------
+ */
+
+#include "postgres_fe.h"
+
+#include <fcntl.h>
+#include <time.h>
+
+#include "libpq-fe.h"
+
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+
+/* lifetime of the access_short token, in seconds */
+#define SHORT_LIFETIME 20
+
+static char *b64url(const unsigned char *data, int len);
+static char *make_token(EVP_PKEY *key, const char *kid, const char *payload);
+
+static void
+usage(void)
+{
+	fprintf(stderr, "usage: identity_test gen <dir>\n");
+	fprintf(stderr, "       identity_test client <conninfo>\n");
+	exit(1);
+}
+
+/*
+ * b64url -- base64url without padding
+ */
+static char *
+b64url(const unsigned char *data, int len)
+{
+	static const char tbl[] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+	char	   *out = malloc((len + 2) / 3 * 4 + 1);
+	int			i = 0,
+				j = 0;
+
+	while (i + 3 <= len)
+	{
+		unsigned long v = ((unsigned long) data[i] << 16) |
+			((unsigned long) data[i + 1] << 8) | data[i + 2];
+
+		out[j++] = tbl[(v >> 18) & 0x3f];
+		out[j++] = tbl[(v >> 12) & 0x3f];
+		out[j++] = tbl[(v >> 6) & 0x3f];
+		out[j++] = tbl[v & 0x3f];
+		i += 3;
+	}
+	if (len - i == 1)
+	{
+		unsigned long v = (unsigned long) data[i] << 16;
+
+		out[j++] = tbl[(v >> 18) & 0x3f];
+		out[j++] = tbl[(v >> 12) & 0x3f];
+	}
+	else if (len - i == 2)
+	{
+		unsigned long v = ((unsigned long) data[i] << 16) |
+			((unsigned long) data[i + 1] << 8);
+
+		out[j++] = tbl[(v >> 18) & 0x3f];
+		out[j++] = tbl[(v >> 12) & 0x3f];
+		out[j++] = tbl[(v >> 6) & 0x3f];
+	}
+	out[j] = '\0';
+	return out;
+}
+
+/*
+ * make_token -- sign "<header>.<payload>" and return the JWT
+ */
+static char *
+make_token(EVP_PKEY *key, const char *kid, const char *payload)
+{
+	char		header[128];
+	char	   *h,
+			   *p,
+			   *input,
+			   *s;
+	size_t		siglen = 0;
+	unsigned char *sig;
+	EVP_MD_CTX *ctx;
+	size_t		outlen = 0;
+
+	snprintf(header, sizeof(header),
+			 "{\"alg\":\"RS256\",\"kid\":\"%s\",\"typ\":\"JWT\"}", kid);
+	h = b64url((const unsigned char *) header, strlen(header));
+	p = b64url((const unsigned char *) payload, strlen(payload));
+	input = malloc(strlen(h) + strlen(p) + 2);
+	sprintf(input, "%s.%s", h, p);
+
+	ctx = EVP_MD_CTX_new();
+	if (ctx == NULL ||
+		EVP_DigestSignInit(ctx, NULL, EVP_sha256(), NULL, key) != 1 ||
+		EVP_DigestSign(ctx, NULL, &outlen, (unsigned char *) input,
+					   strlen(input)) != 1)
+	{
+		fprintf(stderr, "could not sign token\n");
+		exit(1);
+	}
+	sig = malloc(outlen);
+	if (EVP_DigestSign(ctx, sig, &outlen, (unsigned char *) input,
+					   strlen(input)) != 1)
+	{
+		fprintf(stderr, "could not sign token\n");
+		exit(1);
+	}
+	siglen = outlen;
+	EVP_MD_CTX_free(ctx);
+
+	s = b64url(sig, (int) siglen);
+
+	free(h);
+	free(p);
+	free(sig);
+
+	{
+		char	   *jwt = malloc(strlen(input) + strlen(s) + 2);
+
+		sprintf(jwt, "%s.%s", input, s);
+		free(input);
+		free(s);
+		return jwt;
+	}
+}
+
+static EVP_PKEY *
+gen_rsa_key(void)
+{
+	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+	EVP_PKEY   *key = NULL;
+
+	if (ctx == NULL ||
+		EVP_PKEY_keygen_init(ctx) != 1 ||
+		EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, 2048) != 1 ||
+		EVP_PKEY_keygen(ctx, &key) != 1)
+	{
+		fprintf(stderr, "could not generate RSA key\n");
+		exit(1);
+	}
+	EVP_PKEY_CTX_free(ctx);
+	return key;
+}
+
+static void
+write_jwk(FILE *fp, const char *kid, EVP_PKEY *key)
+{
+	BIGNUM	   *n = NULL,
+			   *e = NULL;
+	unsigned char *nb,
+			   *eb;
+	int			nlen,
+				elen;
+	char	   *ns,
+			   *es;
+
+	if (EVP_PKEY_get_bn_param(key, OSSL_PKEY_PARAM_RSA_N, &n) != 1 ||
+		EVP_PKEY_get_bn_param(key, OSSL_PKEY_PARAM_RSA_E, &e) != 1)
+	{
+		fprintf(stderr, "could not read RSA key\n");
+		exit(1);
+	}
+	nlen = BN_num_bytes(n);
+	elen = BN_num_bytes(e);
+	nb = malloc(nlen);
+	eb = malloc(elen);
+	BN_bn2bin(n, nb);
+	BN_bn2bin(e, eb);
+	ns = b64url(nb, nlen);
+	es = b64url(eb, elen);
+
+	fprintf(fp,
+			"{\"kty\":\"RSA\",\"kid\":\"%s\",\"use\":\"sig\","
+			"\"alg\":\"RS256\",\"n\":\"%s\",\"e\":\"%s\"}",
+			kid, ns, es);
+
+	free(nb);
+	free(eb);
+	free(ns);
+	free(es);
+}
+
+static void
+write_jwks(const char *dir, const char *name, EVP_PKEY *key1, EVP_PKEY *key2)
+{
+	char		path[1024];
+	FILE	   *fp;
+
+	snprintf(path, sizeof(path), "%s/%s", dir, name);
+	fp = fopen(path, "wb");
+	if (fp == NULL)
+	{
+		fprintf(stderr, "could not write %s: %m\n", path);
+		exit(1);
+	}
+	fprintf(fp, "{\"keys\":[");
+	write_jwk(fp, "k1", key1);
+	if (key2 != NULL)
+	{
+		fprintf(fp, ",");
+		write_jwk(fp, "k2", key2);
+	}
+	fprintf(fp, "]}\n");
+	fclose(fp);
+}
+
+static void
+add_token(FILE *fp, bool *first, const char *name, EVP_PKEY *key,
+		  const char *kid, const char *payload)
+{
+	char	   *jwt = make_token(key, kid, payload);
+
+	fprintf(fp, "%s\n \"%s\": \"%s\"", *first ? "" : ",", name, jwt);
+	*first = false;
+	free(jwt);
+}
+
+static void
+gen_tokens(const char *dir)
+{
+	EVP_PKEY   *key1 = gen_rsa_key();
+	EVP_PKEY   *key2 = gen_rsa_key();
+	char		path[1024];
+	FILE	   *fp;
+	long		now = (long) time(NULL);
+	long		exp = now + 1800;
+	char		payload[2048];
+	bool		first = true;
+
+	write_jwks(dir, "jwks.json", key1, NULL);
+	write_jwks(dir, "jwks_k2.json", key1, key2);
+
+	snprintf(path, sizeof(path), "%s/tokens.json", dir);
+	fp = fopen(path, "wb");
+	if (fp == NULL)
+	{
+		fprintf(stderr, "could not write %s: %m\n", path);
+		exit(1);
+	}
+	fprintf(fp, "{");
+
+#define ADD(name, kid, key, ...) \
+	do { \
+		snprintf(payload, sizeof(payload), __VA_ARGS__); \
+		add_token(fp, &first, name, key, kid, payload); \
+	} while (0)
+
+	/* the context used by most tests */
+	ADD("access", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"],"
+		"\"client_id\":\"crm\",\"region\":\"east\"}", now, exp);
+	/* same claims, written in a different order */
+	ADD("access_reordered", "k1", key1,
+		"{\"region\":\"east\",\"client_id\":\"crm\",\"roles\":[\"analyst\"],"
+		"\"sub\":\"wang\",\"aud\":\"aod\",\"exp\":%ld,\"iat\":%ld,"
+		"\"iss\":\"https://idp.example.com\"}", exp, now);
+	ADD("user", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod-user\",\"sub\":\"wang\",\"roles\":[\"op_agent\"],"
+		"\"region\":\"east\"}", now, exp);
+	ADD("access_roles_other", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"op_agent\"]}",
+		now, exp);
+	/* the user token audience is not checked */
+	ADD("user_aud_other", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"other\",\"sub\":\"wang\",\"roles\":[\"op_agent\"],"
+		"\"region\":\"east\"}", now, exp);
+
+	/* failures */
+	ADD("expired", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"]}",
+		now - 7200, now - 3600);
+	ADD("no_iat", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"]}",
+		exp);
+	ADD("long_life", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"]}",
+		now - 100, now + 7100);
+	ADD("aud_mismatch", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"other\",\"sub\":\"wang\",\"roles\":[\"analyst\"]}",
+		now, exp);
+	ADD("aud_missing", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"sub\":\"wang\",\"roles\":[\"analyst\"]}", now, exp);
+	ADD("empty_roles", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[]}", now, exp);
+	ADD("no_roles", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\"}", now, exp);
+	ADD("roles_not_array", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":\"analyst\"}", now, exp);
+	ADD("unknown_role", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"nosuchrole\"]}",
+		now, exp);
+	ADD("untrusted_iss", "k1", key1,
+		"{\"iss\":\"https://untrusted.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"]}",
+		now, exp);
+	ADD("badsig", "k1", key2,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"]}",
+		now, exp);
+	ADD("kid_miss", "k2", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"]}",
+		now, exp);
+	/* signed with the second key, found only in jwks_k2.json */
+	ADD("access_k2", "k2", key2,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"],"
+		"\"client_id\":\"crm\",\"region\":\"east\"}", now, exp);
+	/* the end user token must carry the user claim */
+	ADD("user_no_sub", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod-user\",\"roles\":[\"op_agent\"]}", now, exp);
+
+	/*
+	 * Expires during a transaction: the test sleeps past exp.  The end user
+	 * token outlives it, so the earliest exp is the access token's.
+	 */
+	ADD("access_short", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"]}",
+		now, now + SHORT_LIFETIME);
+
+	fprintf(fp, "\n}\n");
+	fclose(fp);
+
+	snprintf(path, sizeof(path), "%s/now", dir);
+	fp = fopen(path, "wb");
+	if (fp == NULL)
+	{
+		fprintf(stderr, "could not write %s: %m\n", path);
+		exit(1);
+	}
+	fprintf(fp, "%ld\n", now);
+	fclose(fp);
+}
+
+/*
+ * read_token_file -- read a token from a file; "-" means NULL
+ */
+static char *
+read_token_file(const char *path)
+{
+	FILE	   *fp;
+	char	   *buf;
+	size_t		n;
+
+	if (strcmp(path, "-") == 0)
+		return NULL;
+	fp = fopen(path, "rb");
+	if (fp == NULL)
+	{
+		fprintf(stderr, "could not read %s: %m\n", path);
+		exit(1);
+	}
+	buf = malloc(65536);
+	n = fread(buf, 1, 65535, fp);
+	buf[n] = '\0';
+	fclose(fp);
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+		buf[--n] = '\0';
+	return buf;
+}
+
+static const char *
+status_name(ExecStatusType status)
+{
+	switch (status)
+	{
+		case PGRES_EMPTY_QUERY:
+			return "EMPTY";
+		case PGRES_COMMAND_OK:
+			return "COMMAND";
+		case PGRES_TUPLES_OK:
+			return "TUPLES";
+		case PGRES_COPY_OUT:
+			return "COPYOUT";
+		case PGRES_COPY_IN:
+			return "COPYIN";
+		case PGRES_FATAL_ERROR:
+			return "FATAL";
+		default:
+			return "OTHER";
+	}
+}
+
+static char *
+first_line(const char *msg)
+{
+	static char buf[1024];
+	int			i = 0;
+
+	while (msg[i] != '\0' && msg[i] != '\n' && i < (int) sizeof(buf) - 1)
+	{
+		buf[i] = msg[i];
+		i++;
+	}
+	buf[i] = '\0';
+	return buf;
+}
+
+static int
+run_client(const char *conninfo)
+{
+	PGconn	   *conn;
+	char		line[65536];
+
+#ifdef WIN32
+	/* the test matches output lines ending in a bare newline */
+	_setmode(fileno(stdout), O_BINARY);
+#endif
+
+	conn = PQconnectdb(conninfo);
+
+	if (PQstatus(conn) != CONNECTION_OK)
+	{
+		printf("CONN fail\n");
+		printf("ERR %s\n", first_line(PQerrorMessage(conn)));
+		fflush(stdout);
+		PQfinish(conn);
+		return 1;
+	}
+	printf("CONN ok\n");
+	fflush(stdout);
+
+	while (fgets(line, sizeof(line), stdin) != NULL)
+	{
+		size_t		len = strlen(line);
+
+		while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+			line[--len] = '\0';
+		if (len == 0)
+			continue;
+
+		if (strncmp(line, "SET ", 4) == 0)
+		{
+			char	   *access_path = line + 4;
+			char	   *user_path = strchr(access_path, ' ');
+			char	   *access_token;
+			char	   *user_token;
+			int			rc;
+
+			if (user_path == NULL)
+			{
+				printf("SET fail\n");
+				fflush(stdout);
+				continue;
+			}
+			*user_path++ = '\0';
+			access_token = read_token_file(access_path);
+			user_token = read_token_file(user_path);
+			rc = PQsetIdentity(conn, access_token, user_token);
+			printf("SET %d\n", rc);
+			free(access_token);
+			free(user_token);
+			if (!rc)
+			{
+				printf("ERR %s\n", first_line(PQerrorMessage(conn)));
+				if (PQstatus(conn) == CONNECTION_BAD)
+				{
+					printf("DEAD\n");
+					break;
+				}
+			}
+		}
+		else if (strncmp(line, "SLEEP ", 6) == 0)
+		{
+			pg_usleep(atol(line + 6) * 1000000L);
+			printf("SLEPT\n");
+		}
+		else if (strncmp(line, "SQL ", 4) == 0)
+		{
+			PGresult   *res = PQexec(conn, line + 4);
+
+			if (res == NULL ||
+				(PQresultStatus(res) != PGRES_TUPLES_OK &&
+				 PQresultStatus(res) != PGRES_COMMAND_OK))
+			{
+				printf("RES %s\n",
+					   res == NULL ? "NULL" : status_name(PQresultStatus(res)));
+				printf("ERR %s\n",
+					   first_line(res == NULL ? PQerrorMessage(conn) :
+								  PQresultErrorMessage(res)));
+				if (res != NULL)
+					PQclear(res);
+				/* once the connection is gone, nothing else can run */
+				if (PQstatus(conn) == CONNECTION_BAD)
+				{
+					printf("DEAD\n");
+					break;
+				}
+			}
+			else
+			{
+				int			nrows = PQntuples(res);
+
+				printf("RES %s %d\n", status_name(PQresultStatus(res)), nrows);
+				for (int r = 0; r < nrows; r++)
+				{
+					printf("ROW ");
+					for (int c = 0; c < PQnfields(res); c++)
+						printf("%s%s", c > 0 ? "|" : "",
+							   PQgetvalue(res, r, c));
+					printf("\n");
+				}
+				PQclear(res);
+			}
+		}
+		else
+		{
+			printf("ERR unknown command\n");
+		}
+		fflush(stdout);
+	}
+
+	PQfinish(conn);
+	return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+	if (argc < 3)
+		usage();
+
+	if (strcmp(argv[1], "gen") == 0)
+	{
+		gen_tokens(argv[2]);
+		return 0;
+	}
+	if (strcmp(argv[1], "client") == 0)
+		return run_client(argv[2]);
+
+	usage();
+	return 1;
+}

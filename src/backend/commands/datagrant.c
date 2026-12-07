@@ -32,6 +32,7 @@
 #include "catalog/objectaddress.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_datagrant.h"
+#include "catalog/pg_datarole.h"
 #include "commands/datagrant.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
@@ -52,6 +53,7 @@
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/syscache.h"
 
 
 /* One operation of a privilege list, e.g. "UPDATE (phone, owner)" */
@@ -783,4 +785,105 @@ validate_qual_vars_walker(Node *node, Relation rel)
 			att->atttypmod != var->vartypmod;
 	}
 	return expression_tree_walker(node, validate_qual_vars_walker, rel);
+}
+
+/*
+ * Data roles
+ *
+ * A data role is an authorization principal for data grants.  It is
+ * deliberately not a database role: it cannot log in, cannot own objects,
+ * and is never granted to or from a database role.  The two naming spaces
+ * are independent, so a data role and a database role may share a name.
+ */
+
+/*
+ * CreateDataRole -- CREATE DATA ROLE
+ */
+void
+CreateDataRole(CreateDataRoleStmt *stmt)
+{
+	Relation	rel;
+	Oid			roleid;
+	Datum		values[Natts_pg_datarole];
+	bool		nulls[Natts_pg_datarole];
+	NameData	rolename;
+	HeapTuple	tup;
+
+	if (stmt->replace)
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR),
+				 errmsg("CREATE DATA ROLE does not support OR REPLACE")));
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("permission denied to create data role \"%s\"",
+						stmt->datarolename)));
+
+	if (OidIsValid(GetSysCacheOid1(DATAROLENAME, Anum_pg_datarole_oid,
+								   CStringGetDatum(stmt->datarolename))))
+		ereport(ERROR,
+				(errcode(ERRCODE_DUPLICATE_OBJECT),
+				 errmsg("data role \"%s\" already exists",
+						stmt->datarolename)));
+
+	rel = table_open(DataRoleRelationId, RowExclusiveLock);
+	roleid = GetNewOidWithIndex(rel, DataRoleOidIndexId,
+								Anum_pg_datarole_oid);
+
+	MemSet(nulls, false, sizeof(nulls));
+	namestrcpy(&rolename, stmt->datarolename);
+	values[Anum_pg_datarole_oid - 1] = ObjectIdGetDatum(roleid);
+	values[Anum_pg_datarole_drname - 1] = NameGetDatum(&rolename);
+
+	tup = heap_form_tuple(RelationGetDescr(rel), values, nulls);
+	CatalogTupleInsert(rel, tup);
+	heap_freetuple(tup);
+
+	table_close(rel, RowExclusiveLock);
+}
+
+/*
+ * DropDataRole -- DROP DATA ROLE [IF EXISTS]
+ */
+void
+DropDataRole(DropDataRoleStmt *stmt)
+{
+	Relation	rel;
+	ListCell   *cell;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("permission denied to drop data roles")));
+
+	rel = table_open(DataRoleRelationId, RowExclusiveLock);
+
+	foreach(cell, stmt->roles)
+	{
+		char	   *rolename = strVal(lfirst(cell));
+		HeapTuple	tup;
+
+		tup = SearchSysCache1(DATAROLENAME, CStringGetDatum(rolename));
+		if (!HeapTupleIsValid(tup))
+		{
+			if (!stmt->missing_ok)
+				ereport(ERROR,
+						(errcode(ERRCODE_UNDEFINED_OBJECT),
+						 errmsg("data role \"%s\" does not exist",
+								rolename)));
+			ereport(NOTICE,
+					(errmsg("data role \"%s\" does not exist, skipping",
+							rolename)));
+			continue;
+		}
+
+		CatalogTupleDelete(rel, &tup->t_self);
+		ReleaseSysCache(tup);
+
+		/* make the deletion visible to the next iteration */
+		CommandCounterIncrement();
+	}
+
+	table_close(rel, RowExclusiveLock);
 }

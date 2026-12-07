@@ -16,7 +16,7 @@
 #include "access/xact.h"
 #include "catalog/namespace.h"
 #include "commands/async.h"
-#include "commands/discard.h"
+#include "commands/identity.h"
 #include "commands/prepare.h"
 #include "commands/sequence.h"
 #include "utils/guc.h"
@@ -75,4 +75,5 @@ DiscardAll(bool isTopLevel)
 	ResetPlanCache();
 	ResetTempTableNamespace();
 	ResetSequenceCaches();
+	clear_identity_tokens();
 }

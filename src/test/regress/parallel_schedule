@@ -145,6 +145,12 @@ test: fast_default
 # data grants (cell-level access control); creates roles, so run alone
 test: datagrant
 
+# data roles; creates roles, so run alone
+test: data_role
+
+# trusted issuers; creates roles, so run alone
+test: trusted_issuer
+
 # run tablespace test at the end because it drops the tablespace created during
 # setup that other tests may use.
 test: tablespace

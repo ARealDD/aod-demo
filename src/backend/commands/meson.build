@@ -28,6 +28,7 @@ backend_sources += files(
   'explain_state.c',
   'extension.c',
   'foreigncmds.c',
+  'identity.c',
   'functioncmds.c',
   'indexcmds.c',
   'lockcmds.c',

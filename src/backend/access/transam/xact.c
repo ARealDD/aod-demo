@@ -36,6 +36,7 @@
 #include "catalog/pg_enum.h"
 #include "catalog/storage.h"
 #include "commands/async.h"
+#include "commands/identity.h"
 #include "commands/tablecmds.h"
 #include "commands/trigger.h"
 #include "common/pg_prng.h"
@@ -2500,6 +2501,8 @@ CommitTransaction(void)
 	 * done with commit processing, set current transaction state back to
 	 * default
 	 */
+	identity_transaction_end();
+
 	s->state = TRANS_DEFAULT;
 
 	RESUME_INTERRUPTS();
@@ -2796,6 +2799,8 @@ PrepareTransaction(void)
 	 * done with 1st phase commit processing, set current transaction state
 	 * back to default
 	 */
+	identity_transaction_end();
+
 	s->state = TRANS_DEFAULT;
 
 	RESUME_INTERRUPTS();
@@ -3049,6 +3054,8 @@ CleanupTransaction(void)
 	 * done with abort processing, set current transaction state back to
 	 * default
 	 */
+	identity_transaction_end();
+
 	s->state = TRANS_DEFAULT;
 }
 

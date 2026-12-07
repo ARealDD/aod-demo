@@ -290,6 +290,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 		CreateFdwStmt CreateForeignServerStmt CreateForeignTableStmt
 		CreateAssertionStmt CreateTransformStmt CreateTrigStmt CreateEventTrigStmt
 		CreateUserStmt CreateUserMappingStmt CreateRoleStmt CreatePolicyStmt
+		CreateDataRoleStmt DropDataRoleStmt
 		CreatedbStmt DeclareCursorStmt DefineStmt DeleteStmt DiscardStmt DoStmt
 		DropOpClassStmt DropOpFamilyStmt DropStmt
 		DropCastStmt DropRoleStmt
@@ -1066,6 +1067,7 @@ stmt:
 			| CreateTrigStmt
 			| CreateEventTrigStmt
 			| CreateRoleStmt
+			| CreateDataRoleStmt
 			| CreateUserStmt
 			| CreateUserMappingStmt
 			| CreatedbStmt
@@ -1084,6 +1086,7 @@ stmt:
 			| DropTableSpaceStmt
 			| DropTransformStmt
 			| DropRoleStmt
+			| DropDataRoleStmt
 			| DropUserMappingStmt
 			| DropdbStmt
 			| ExecuteStmt
@@ -1471,6 +1474,42 @@ DropRoleStmt:
 					$$ = (Node *) n;
 				}
 			;
+
+/*****************************************************************************
+ *
+ *		CREATE DATA ROLE and DROP DATA ROLE
+ *
+ *****************************************************************************/
+
+CreateDataRoleStmt:
+			CREATE opt_or_replace DATA_P ROLE ColId
+				{
+					CreateDataRoleStmt *n = makeNode(CreateDataRoleStmt);
+
+					n->replace = $2;
+					n->datarolename = $5;
+					$$ = (Node *) n;
+				}
+		;
+
+DropDataRoleStmt:
+			DROP DATA_P ROLE ColId
+				{
+					DropDataRoleStmt *n = makeNode(DropDataRoleStmt);
+
+					n->roles = list_make1(makeString($4));
+					n->missing_ok = false;
+					$$ = (Node *) n;
+				}
+			| DROP DATA_P ROLE IF_P EXISTS ColId
+				{
+					DropDataRoleStmt *n = makeNode(DropDataRoleStmt);
+
+					n->roles = list_make1(makeString($6));
+					n->missing_ok = true;
+					$$ = (Node *) n;
+				}
+		;
 
 
 /*****************************************************************************

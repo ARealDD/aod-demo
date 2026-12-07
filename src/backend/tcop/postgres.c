@@ -37,6 +37,7 @@
 #include "catalog/pg_type.h"
 #include "commands/async.h"
 #include "commands/event_trigger.h"
+#include "commands/identity.h"
 #include "commands/prepare.h"
 #include "common/pg_prng.h"
 #include "jit/jit.h"
@@ -182,6 +183,8 @@ static void finish_xact_command(void);
 static bool IsTransactionExitStmt(Node *parsetree);
 static bool IsTransactionExitStmtList(List *pstmts);
 static bool IsTransactionStmtList(List *pstmts);
+static bool IdentityStatementsExempt(List *raw_parsetree_list);
+static bool IdentityPortalExempt(List *stmts);
 static void drop_unnamed_stmt(void);
 static void log_disconnections(int code, Datum arg);
 static void enable_statement_timeout(void);
@@ -434,6 +437,11 @@ SocketBackend(StringInfo inBuf)
 			break;
 
 		case PqMsg_CopyData:
+			maxmsglen = PQ_LARGE_MESSAGE_LIMIT;
+			doing_extended_query_message = false;
+			break;
+
+		case PqMsg_SetIdentity:
 			maxmsglen = PQ_LARGE_MESSAGE_LIMIT;
 			doing_extended_query_message = false;
 			break;
@@ -1063,6 +1071,17 @@ exec_simple_query(const char *query_string)
 	 * we are in aborted transaction state!)
 	 */
 	parsetree_list = pg_parse_query(query_string);
+
+	/*
+	 * Establish the transaction's identity context.  Transaction-control
+	 * statements still run when the tokens have expired, so that a
+	 * transaction can always be ended and a connection reset can always
+	 * clear the tokens.
+	 */
+	if (IdentityStatementsExempt(parsetree_list))
+		identity_transaction_statement();
+	else
+		identity_statement_start();
 
 	/* Log immediately if dictated by log_statement */
 	if (check_log_statement(parsetree_list))
@@ -2216,6 +2235,11 @@ exec_execute_message(const char *portal_name, long max_rows)
 	 */
 	start_xact_command();
 
+	if (is_xact_command || IdentityPortalExempt(portal->stmts))
+		identity_transaction_statement();
+	else
+		identity_statement_start();
+
 	/*
 	 * If we re-issue an Execute protocol request against an existing portal,
 	 * then we are only fetching more rows rather than completely re-executing
@@ -2895,6 +2919,45 @@ IsTransactionStmtList(List *pstmts)
 
 		if (pstmt->commandType == CMD_UTILITY &&
 			IsA(pstmt->utilityStmt, TransactionStmt))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * IdentityStatementsExempt -- does this message only control the transaction?
+ */
+static bool
+IdentityStatementsExempt(List *raw_parsetree_list)
+{
+	ListCell   *lc;
+
+	if (raw_parsetree_list == NIL)
+		return false;
+	foreach(lc, raw_parsetree_list)
+	{
+		RawStmt    *raw = lfirst_node(RawStmt, lc);
+		Node	   *stmt = raw->stmt;
+
+		if (!IsA(stmt, TransactionStmt) && !IsA(stmt, DiscardStmt))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * IdentityPortalExempt -- the same test for an extended-protocol portal
+ */
+static bool
+IdentityPortalExempt(List *stmts)
+{
+	if (list_length(stmts) == 1)
+	{
+		PlannedStmt *pstmt = linitial_node(PlannedStmt, stmts);
+
+		if (pstmt->commandType == CMD_UTILITY &&
+			(IsA(pstmt->utilityStmt, TransactionStmt) ||
+			 IsA(pstmt->utilityStmt, DiscardStmt)))
 			return true;
 	}
 	return false;
@@ -5004,6 +5067,49 @@ PostgresMain(const char *dbname, const char *username)
 				 * scenarios.
 				 */
 				proc_exit(0);
+
+			case PqMsg_SetIdentity:
+				{
+					int32		alen;
+					int32		ulen;
+					char	   *atoken = NULL;
+					char	   *utoken = NULL;
+
+					alen = pq_getmsgint(&input_message, 4);
+					if (alen < 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_PROTOCOL_VIOLATION),
+								 errmsg("invalid identity token length")));
+					if (alen > 0)
+						atoken = pnstrdup(pq_getmsgbytes(&input_message, alen),
+										  alen);
+
+					ulen = pq_getmsgint(&input_message, 4);
+					if (ulen < 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_PROTOCOL_VIOLATION),
+								 errmsg("invalid identity token length")));
+					if (ulen > 0)
+						utoken = pnstrdup(pq_getmsgbytes(&input_message, ulen),
+										  ulen);
+
+					pq_getmsgend(&input_message);
+
+					if (IsTransactionBlock())
+						ereport(ERROR,
+								(errcode(ERRCODE_ACTIVE_SQL_TRANSACTION),
+								 errmsg("identity tokens cannot be changed inside a transaction block")));
+
+					set_identity_tokens(atoken, utoken);
+
+					/*
+					 * Always answer with ReadyForQuery, as an error does, so
+					 * that the frontend can wait for the outcome before it
+					 * sends the next query.
+					 */
+					send_ready_for_query = true;
+				}
+				break;
 
 			case PqMsg_CopyData:
 			case PqMsg_CopyDone:

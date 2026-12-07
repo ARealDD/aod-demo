@@ -184,6 +184,7 @@ ClassifyUtilityCommandAsReadOnly(Node *parsetree)
 		case T_CreatePublicationStmt:
 		case T_CreateRangeStmt:
 		case T_CreateRoleStmt:
+		case T_CreateDataRoleStmt:
 		case T_CreateSchemaStmt:
 		case T_CreateSeqStmt:
 		case T_CreateStatsStmt:
@@ -198,6 +199,7 @@ ClassifyUtilityCommandAsReadOnly(Node *parsetree)
 		case T_DefineStmt:
 		case T_DropOwnedStmt:
 		case T_DropRoleStmt:
+		case T_DropDataRoleStmt:
 		case T_DropStmt:
 		case T_DropSubscriptionStmt:
 		case T_DropTableSpaceStmt:
@@ -910,6 +912,10 @@ standard_ProcessUtility(PlannedStmt *pstmt,
 			CreateRole(pstate, (CreateRoleStmt *) parsetree);
 			break;
 
+		case T_CreateDataRoleStmt:
+			CreateDataRole((CreateDataRoleStmt *) parsetree);
+			break;
+
 		case T_AlterRoleStmt:
 			/* no event triggers for global objects */
 			AlterRole(pstate, (AlterRoleStmt *) parsetree);
@@ -923,6 +929,10 @@ standard_ProcessUtility(PlannedStmt *pstmt,
 		case T_DropRoleStmt:
 			/* no event triggers for global objects */
 			DropRole((DropRoleStmt *) parsetree);
+			break;
+
+		case T_DropDataRoleStmt:
+			DropDataRole((DropDataRoleStmt *) parsetree);
 			break;
 
 		case T_ReassignOwnedStmt:
@@ -2993,6 +3003,10 @@ CreateCommandTag(Node *parsetree)
 			tag = CMDTAG_CREATE_ROLE;
 			break;
 
+		case T_CreateDataRoleStmt:
+			tag = CMDTAG_CREATE_DATA_ROLE;
+			break;
+
 		case T_AlterRoleStmt:
 			tag = CMDTAG_ALTER_ROLE;
 			break;
@@ -3003,6 +3017,10 @@ CreateCommandTag(Node *parsetree)
 
 		case T_DropRoleStmt:
 			tag = CMDTAG_DROP_ROLE;
+			break;
+
+		case T_DropDataRoleStmt:
+			tag = CMDTAG_DROP_DATA_ROLE;
 			break;
 
 		case T_DropOwnedStmt:
@@ -3622,6 +3640,10 @@ GetCommandLogLevel(Node *parsetree)
 			lev = LOGSTMT_DDL;
 			break;
 
+		case T_CreateDataRoleStmt:
+			lev = LOGSTMT_DDL;
+			break;
+
 		case T_AlterRoleStmt:
 			lev = LOGSTMT_DDL;
 			break;
@@ -3631,6 +3653,10 @@ GetCommandLogLevel(Node *parsetree)
 			break;
 
 		case T_DropRoleStmt:
+			lev = LOGSTMT_DDL;
+			break;
+
+		case T_DropDataRoleStmt:
 			lev = LOGSTMT_DDL;
 			break;
 
