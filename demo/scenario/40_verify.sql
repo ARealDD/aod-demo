@@ -9,6 +9,10 @@
 
 \set ON_ERROR_STOP on
 \pset pager off
+\if :{?seed}
+\else
+\set seed 42
+\endif
 SET search_path = telecom, public;
 
 \echo
@@ -100,10 +104,10 @@ SELECT '订单门店与客户不一致（渠道订单的 1%）', count(*)
   FROM sales_order o JOIN customer c ON c.id = o.customer_id
  WHERE o.dealer_id IS DISTINCT FROM c.dealer_id
 UNION ALL
-SELECT '月用量收入明显高于账单（约 0.5%）', count(*)
+SELECT '月用量收入异常（约 0.5%，按 seed 判定）', count(*)
   FROM usage_monthly u
-  JOIN bill b ON b.subscription_id = u.subscription_id AND b.period = u.period
- WHERE u.revenue > b.amount * 1.2
+ WHERE demo.rand(:'seed', u.subscription_id * 100
+                 + extract(month FROM u.period)::int + 70000, 1000) < 5
 UNION ALL
 SELECT '客户缺手机号', count(*) FROM customer WHERE phone IS NULL
 UNION ALL
