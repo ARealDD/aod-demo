@@ -367,7 +367,7 @@ CLI 启动
 
 ### 6.1 用星海通信演示场景联调
 
-演示场景（变更 `demo-scenario-data`，已归档于 `openspec/changes/archive/2026-12-10-demo-scenario-data/`）提供了一套可确定性生成的电信客户经营数据，以及 8 个数据角色的 Grant。业务叙事、ER 图、权限矩阵和 NL2SQL 问题库见 `demo/scenario-design.md`，用法见 `demo/scenario/README.md`。它适合作为 Agent CLI 的联调库：数据量足够（M 档约 1600 万行）、内容可读，问题库给出了每个角色的预期结果。
+演示场景（变更 `demo-scenario-data`，已归档于 `openspec/changes/archive/2026-12-10-demo-scenario-data/`）提供了一套可确定性生成的电信客户经营数据，以及 11 个数据角色的 Grant（其中 3 个是单元格级权限的例子，谓词不读 claim）。业务叙事、ER 图、权限矩阵和 NL2SQL 问题库见 `demo/scenario-design.md`，用法见 `demo/scenario/README.md`。它适合作为 Agent CLI 的联调库：数据量足够（M 档约 1600 万行）、内容可读，问题库给出了每个角色的预期结果。
 
 **现状与本文推荐形态的差距**
 

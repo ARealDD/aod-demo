@@ -14,8 +14,8 @@
 场景取电信运营商的省级分公司，核心链路是“组织 → 客户 → 订购 → 订单 / 账单 / 缴费 / 用量 → 工单 / 商机”，另有一条旧系统导入的对照链路。
 
 - **数据**：由固定 seed 确定性生成，静态维度加组合规则，不依赖数据文件。规模由客户数 `cust` 一个参数控制，S 档约 240 万行，M 档约 1600 万行。同一 seed 两次独立生成，行数与校验和完全一致。
-- **权限**：8 个数据角色、46 条 Data Grant，谓词读取令牌中的 claim（`sub`、`org_id`、`org_path`）。人员与门店不是库内对象，以令牌进入上下文；登录账号 `telecom_app` 只负责连接和提交令牌。
-- **演练**：问题库 Q0–Q12 以各人的令牌连接执行，覆盖读遮蔽、组织子树、写前置与后置条件、整行引用、聚合遮蔽和自治 agent，结果全部符合预期（第 5 节）。
+- **权限**：11 个数据角色、56 条 Data Grant。8 个业务角色的谓词读取令牌中的 claim（`sub`、`org_id`、`org_path`）；另外 3 个角色演示单元格级权限——同一列只在部分行上可读，谓词只引用表列。人员与门店不是库内对象，以令牌进入上下文；登录账号 `telecom_app` 只负责连接和提交令牌。
+- **演练**：问题库 Q0–Q15 以各人的令牌连接执行，覆盖读遮蔽、组织子树、写前置与后置条件、整行引用、聚合遮蔽、自治 agent 和单元格级权限，结果全部符合预期（第 5 节）。
 - **性能**：有意保留旧系统文本表、无 GIN 的 `jsonb` 与数组、长文本、宽表等结构；9 条基准查询的 M 档耗时见第 6 节。
 
 ---
@@ -36,6 +36,9 @@
 | 周老板 | 周氏通讯江北店 | `d10001` | `dr_dealer` | 本店订单、佣金、客户名单 |
 | 林悦（小林） | 省公司数据分析 | `e10042` | `dr_analyst` | 套餐、区域、时间的聚合指标 |
 | 运营监控 agent | 自治 agent | `ops-agent` | `dr_ops_agent` | 工单与用量的监控口径 |
+| 星联网优 | 网络优化外包 | `v10001` | `dr_netopt` | 数据事件的小区与流量、语音事件的时长 |
+| 孙婷 | 投诉质检 | `q10001` | `dr_qa` | 投诉工单的内容与处理时效 |
+| 郑洁 | 区域稽核 | `a10001` | `dr_audit` | 开放城市的账单金额、在网客户的电话 |
 | 阿杰 | DBA | （不带令牌） | — | 建库、登记授权、性能 |
 
 典型对话（对应第 5 节问题库）：
@@ -249,7 +252,7 @@ Data Grant 的谓词只能引用本表的列，所以需要按人、按网格、
 | 5 | `30_legacy.sql` | 旧系统表与 RLS 策略、数据质量异常 |
 | 6 | `25_indexes.sql` | 数据写完后统一建索引 |
 | 7 | `40_verify.sql` | 行数、校验和、一致性检查 |
-| 8 | `permissions.sql` | 签发方、数据角色、登录账号、受管标签、46 条 Grant |
+| 8 | `permissions.sql` | 签发方、11 个数据角色、登录账号、受管标签、56 条 Grant |
 
 另有两个单独执行的脚本：`50_benchmark.sql`（基准查询）和 `60_scenarios.sql`（问题库演练）。
 
@@ -282,6 +285,9 @@ Data Grant 的谓词只能引用本表的列，所以需要按人、按网格、
 | `e10042` 林悦 | `dr_analyst` | — | — | 最终用户令牌 |
 | `d10001` 周氏通讯江北店 | `dr_dealer` | — | — | 最终用户令牌 |
 | `ops-agent` 运营监控 | `dr_ops_agent` | — | — | 访问令牌（`client_id = ops-monitor`） |
+| `v10001` 星联网优 | `dr_netopt` | — | — | 最终用户令牌 |
+| `q10001` 孙婷 | `dr_qa` | — | — | 最终用户令牌 |
+| `a10001` 郑洁 | `dr_audit` | — | — | 最终用户令牌 |
 
 ### 4.2 权限矩阵
 
@@ -335,6 +341,26 @@ Data Grant 的谓词只能引用本表的列，所以需要按人、按网格、
 | | ticket | id、org_id、category、priority、status、opened_at | | |
 | | subscription | id、org_id、status | | |
 | | product | id、category | | |
+| `dr_netopt` 网络优化外包 | usage_event | id、subscription_id、org_id、event_time、event_type、bytes、cell_id | | `event_type = '数据'` |
+| | usage_event | id、subscription_id、org_id、event_time、event_type、duration_sec | | `event_type = '语音'` |
+| `dr_qa` 投诉质检 | ticket | id、org_id、category、priority、status | | |
+| | ticket | customer_id、content、opened_at、closed_at | | `category = '服务'` |
+| `dr_audit` 区域稽核 | customer | id、name、city、org_id、value_tier、status | | |
+| | customer | phone | | `status = '在网'` |
+| | bill | id、subscription_id、org_id、period、status | | |
+| | bill | amount、paid_amount（3 条 Grant，各一个城市） | | `org_id IN (江海市 / 海州市 / 临港市的 4 个网格)` |
+
+后三个角色在同一张表上有多条 Grant，列清单与谓词各不相同，因此是**单元格级**的：
+
+| 角色 | 部分可读的列 | 可读的行 | 其余行读出 |
+|---|---|---|---|
+| `dr_netopt` | `bytes`、`cell_id` | 数据事件 | NULL（语音事件）；短信事件整行不可见 |
+| | `duration_sec` | 语音事件 | NULL（数据事件） |
+| `dr_qa` | `customer_id`、`content`、`opened_at`、`closed_at` | 服务类（投诉）工单 | NULL |
+| `dr_audit` | `phone` | 在网客户 | NULL |
+| | `amount`、`paid_amount` | 江海、海州、临港三市的账单 | NULL |
+
+读出时，这些列被改写为 `CASE WHEN 谓词 THEN 列 END`。前 8 个角色每张表只有一条 Grant，列要么在所有可见行上可读（原样输出），要么全部不可读（替换为常量 NULL），不会出现这种表达式。
 
 从矩阵可以读出几条设计意图：
 
@@ -342,7 +368,7 @@ Data Grant 的谓词只能引用本表的列，所以需要按人、按网格、
 - **信用分只授给风控，成本只授给区域经理与财务，佣金只授给区域经理、财务与渠道**；
 - **客户联系方式**授给客户经理、区域经理、客服与渠道（渠道只有电话），财务、风控、分析师看不到；
 - **分析师和运营 agent 拿不到客户标识**（姓名、电话、地址），只能做聚合；
-- `customer_person`、`usage_event`、`sales_lead`（客户经理以外）、`customer_wide` 等受管表没有对应的 Grant，带令牌时读出 0 行；
+- `customer_person`、`customer_wide` 没有任何 Grant；`usage_event` 只授给网络优化外包，`sales_lead` 只授给客户经理。其余角色在这些表上带令牌时读出 0 行；
 - 演示没有使用 Filter，列的收窄都通过 Grant 的列清单完成。
 
 ### 4.3 令牌组合
@@ -351,7 +377,7 @@ Data Grant 的谓词只能引用本表的列，所以需要按人、按网格、
 |---|---|---|---|
 | 访问令牌 + 最终用户令牌 | 最终用户令牌；访问令牌的 claim 对谓词不可见 | 两个令牌的角色取并集 | 尚未演示（见第 9 节） |
 | 只有访问令牌 | 访问令牌 | 访问令牌的角色 | 运营 agent（Q12） |
-| 只有最终用户令牌 | 最终用户令牌 | 最终用户令牌的角色 | 7 名人员（Q0–Q11） |
+| 只有最终用户令牌 | 最终用户令牌 | 最终用户令牌的角色 | 10 名人员（Q0–Q11、Q13–Q15） |
 
 ### 4.4 身份与查询流程
 
@@ -408,6 +434,9 @@ phone 可读；id_number、credit_score 读出 NULL
 | Q10 | 王建国 | `UPDATE … WHERE customer IS NOT NULL` | 报错 `column "customer_type" of table "customer" is not readable under data grants`：整行引用视为引用全部列 |
 | Q11 | 王建国 | 聚合中的遮蔽值 | `count(*)` 118、`count(phone)` 113（5 人原本就没有手机号）、`count(id_number)` 0 |
 | Q12 | 运营 agent | 未结工单按网格统计；客户表 | 工单按网格聚合可见（江南网格 1 007 单最多）；客户表 0 行 |
+| Q13 | 星联网优 | 各类事件的可读情况；流量最高的小区 | 数据事件 684 646 条，`bytes` 全部可读、`duration_sec` 0；语音事件 215 809 条，反之；短信事件不出现；`peer_number` 可读 0；流量前 5 的小区各约 208–211 MB |
+| Q14 | 孙婷 | 各类工单的内容是否可读；最近 5 条投诉 | 只有服务类 12 605 条的 `content` 可读，`is_column_authorized(content)` 同样只在这 12 605 条上为真；`ORDER BY opened_at DESC LIMIT 5` 返回 5 条时间为 NULL 的终端、账单类工单，改为 `DESC NULLS LAST` 才得到 11 月 26 日的 5 条投诉 |
+| Q15 | 郑洁 | 各城市账单与金额；客户电话 | 六市账单全部计数；江海、海州、临港的金额全部可读（江海 189 103 397.03），青川、南岭、北湖可读 0、合计为 NULL；在网客户 18 350 人中电话可读 17 799（其余原本没有电话），停机、销户客户可读 0 |
 
 ### 5.1 写路径
 
@@ -427,6 +456,7 @@ phone 可读；id_number、credit_score 读出 NULL
 
 - **数据范围交给 Grant，不在 SQL 里重复写。** 带令牌时，客户经理在 `usage_monthly` 上读不到 `owner_employee_id`。如果生成的 SQL 再写一遍 `WHERE owner_employee_id = 'e10231'`，条件读到的是 NULL，结果为 0 行，而且不报错。只写业务条件（时间、类别等），范围由 Grant 决定；
 - **按列过滤或分组前，先确认该列对当前角色可读。** 例如风控读不到 `segment`，按它分组会得到一个 NULL 组。可以在生成前按角色裁剪语义层（只暴露可读列），或者用 `is_column_authorized(列)` 检查；
+- **按可能被遮蔽的列排序时写 `NULLS LAST`。** 遮蔽后的行在排序键上为 NULL，`ORDER BY 列 DESC` 默认把 NULL 排在最前，“最近 N 条”会返回 N 条被遮蔽的行而不报错（Q14）。也可以先过滤到该列可读的行（如 `WHERE category = '服务'`）；
 - **大表上的范围谓词会影响性能**，见第 6 节。
 
 ---
@@ -470,11 +500,28 @@ phone 可读；id_number、credit_score 读出 NULL
 
 原基准中 B5–B8 没有对照：`profile`、`tags` 没有角色可读，旧系统表不受管，宽表没有 Grant。
 
+### 6.2 单元格遮蔽
+
+P4–P6 测不到遮蔽开销，因为前 8 个角色每张表只有一条 Grant，不会生成 `CASE` 表达式。`bench_identity.sh masking` 用 3 个单元格级角色测量，每项对照“原始”（表属主执行同一 SQL）与“手写等价”（表属主自己写出行过滤与 `CASE`）。M 档结果（完整表格见 `BASELINE.md` 第 4 节）：
+
+| 类别 | 编号 | 带令牌 / 原始 | 带令牌 / 手写等价 | 说明 |
+|---|---|---:|---:|---|
+| 只有行过滤 | M1a | 2.1 | 1.0 | 计数不能再走仅索引扫描，逐行求谓词 |
+| 遮蔽列 1 个 / 3 个 | M1b / M1c | 1.2 / 1.4 | 1.0 / 1.1 | 每多一个遮蔽列约 +10% |
+| 谓词 1 / 3 / 6 条 | M2a–c | 1.2 / 1.9 / 2.2 | 1.0 | 遮蔽条件是各谓词的 OR |
+| `LIKE`、`IS NULL` | M3a / M3b | 82 / 42 | 1.0 / 0.7 | 不改写回原列，索引失效 |
+| 等值、范围 | M4a / M4b | 1.1 / 3.5 | **0.04** | 改写回原列，仍走索引；手写 `CASE` 做不到 |
+| 排序取前 10 | M5 | 57 | 1.0 | 排序键是 `CASE`，只能全表排序 |
+| 判别函数 | M6a / M6b | 0.8 / 1.5 | 1.0 / 1.2 | 无明显额外开销 |
+
+结论：遮蔽机制本身与应用手写的 `CASE` 代价相同；“受保护”的代价来自逐行计算，随遮蔽列数与谓词条数增长；最大的差别在索引——leakproof 条件靠内核改写保住了索引，`LIKE`、`IS NULL` 与按遮蔽列排序则会退化为全表处理。
+
 ## 7. 与内核能力的对应
 
 | 能力 | 场景中的体现 |
 |---|---|
-| 单元格遮蔽 | 身份证号、信用分、成本、佣金等列按角色读出 NULL（Q1、Q3、Q5、Q7、Q11） |
+| 列遮蔽 | 身份证号、信用分、成本、佣金等列按角色整列读出 NULL（Q1、Q3、Q5、Q7、Q11） |
+| 单元格遮蔽 | 同一列只在部分行上可读：外包的流量与时长、质检的投诉内容、稽核的城市金额与在网电话（Q13–Q15） |
 | 行谓词读 claim | “我名下”“本店”按 `sub`，网格按 `org_id`，组织子树按 `org_path`（Q1、Q2、Q4、Q6） |
 | 多表关联 | 每张表按各自的 Grant 判定，关联发生在遮蔽之后（Q1、Q5、Q7） |
 | 写前置与后置条件 | Q8 只能改可见行；Q9 新行越出谓词时报错 |
@@ -517,6 +564,7 @@ phone 可读；id_number、credit_score 读出 NULL
 已完成：
 
 - 带令牌连接的对照基准（变更 `demo-identity-benchmark`，结果见第 6.1 节与 `BASELINE.md` 第 3 节）。
+- 单元格级权限的演示与遮蔽开销基准（变更 `demo-cell-masking`，结果见第 6.2 节与 `BASELINE.md` 第 4 节）。
 
 后续（计划另起变更）：
 
@@ -527,6 +575,8 @@ phone 可读；id_number、credit_score 读出 NULL
 
 - 引用 claim 的谓词使整条查询不能并行；
 - `claim_json(…) ? 列` 这类集合判断用不上该列的 B-tree 索引。在内核改进之前，大表上的范围谓词宜写成等值比较（如 `org_id = claim_text('org_id')`），至少能用上索引。
+- 遮蔽列上的 `LIKE`、`IS NULL` 不改写回原列，用不上索引；按遮蔽列排序取前 N 只能全表排序。
+- 同一列的单元格级 Grant 条数越多，遮蔽条件越长；宜尽量用一条谓词表达。
 
 ---
 

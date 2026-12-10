@@ -21,3 +21,6 @@ token e10031 {"sub":"e10031","name":"赵磊","roles":["dr_risk"]}
 token e10042 {"sub":"e10042","name":"林悦","roles":["dr_analyst"]}
 token d10001 {"sub":"d10001","name":"周氏通讯江北店","roles":["dr_dealer"]}
 token ops_agent {"sub":"ops-agent","client_id":"ops-monitor","roles":["dr_ops_agent"]}
+token v10001 {"sub":"v10001","name":"星联网优","roles":["dr_netopt"]}
+token q10001 {"sub":"q10001","name":"孙婷","roles":["dr_qa"]}
+token a10001 {"sub":"a10001","name":"郑洁","roles":["dr_audit"]}

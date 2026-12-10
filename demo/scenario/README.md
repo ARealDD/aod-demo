@@ -87,15 +87,23 @@ psql -d telecom_demo -f 60_scenarios.sql # NL2SQL 问题演练
 
 ### 带令牌对照基准
 
-`50_benchmark.sql` 以表属主身份执行，按规格不受 Data Grant 约束，测的是裸表耗时。`bench_identity.sh` 把 6 个查询分别以“表属主不带令牌”和“角色令牌”两种身份执行，核对两侧结果一致，再用 pgbench 计时：
+`50_benchmark.sql` 以表属主身份执行，按规格不受 Data Grant 约束，测的是裸表耗时。`bench_identity.sh` 有两套对照：
+
+| 套件 | 内容 |
+|---|---|
+| `pairs`（默认） | P1–P6：同一问题分别以“表属主不带令牌、显式写出范围”和“角色令牌”执行，两侧结果相同 |
+| `masking` | M1–M6：单元格遮蔽的开销。每项三条查询：表属主执行同一 SQL（原始）、表属主手写行过滤与 `CASE`（手写等价，结果与带令牌相同）、角色令牌 |
 
 ```bash
-PSQL=psql PGBENCH=pgbench ./bench_identity.sh telecom_demo 10   # 库名、每条重复次数
+PSQL=psql PGBENCH=pgbench ./bench_identity.sh telecom_demo 10            # pairs，每条 10 次
+PSQL=psql PGBENCH=pgbench ./bench_identity.sh telecom_demo 10 masking    # M1、M2 每条 30 次（N_HEAVY），其余 10 次
 ```
 
+`masking` 套件中的 M2 会临时增删稽核（`dr_audit`）在 `bill` 上的城市金额 Grant，脚本结束时（包括中途失败）执行 `bench/masking_post.sql` 恢复为 3 条。
+
 - 裸表一侧以 `BARE_USER`（默认 `$PGUSER`）连接，带令牌一侧以 `telecom_app` 连接，令牌从 `identity/tokens.psql` 读取，经环境变量 `PGENDUSERTOKEN` 传给 libpq；
-- 输出一张 Markdown 表：行数、结果是否一致、两侧平均延迟与标准差、比值，以及计划特征（是否并行、是否用索引、是否有 claim 过滤）；
-- 配对的说明、以及原基准中 B5–B8 没有纳入的原因见 `bench/README.md`。
+- 输出一张 Markdown 表：结果是否一致、各侧平均延迟与标准差、比值，以及计划特征（是否并行、是否用索引、是否排序、是否有 claim 过滤）；
+- 每一项的说明、以及原基准中 B5–B8 没有纳入的原因见 `bench/README.md`。
 
 本机的生成耗时、数据库大小与两组基准结果见 [`BASELINE.md`](BASELINE.md)。
 
@@ -122,6 +130,13 @@ CREATE TABLE usage_event_part (LIKE usage_event INCLUDING ALL) PARTITION BY RANG
 | `d10001` | 周氏通讯江北店 | 合作门店 | `dr_dealer` | 本店订单与佣金 |
 | `e10042` | 林悦 | 省公司数据分析 | `dr_analyst` | 聚合指标 |
 | `ops_agent` | — | 运营 agent | `dr_ops_agent` | 监控与聚合 |
+| `v10001` | 星联网优 | 网络优化外包 | `dr_netopt` | 数据事件的小区与流量、语音事件的时长 |
+| `q10001` | 孙婷 | 投诉质检 | `dr_qa` | 投诉工单的内容与处理时效 |
+| `a10001` | 郑洁 | 区域稽核 | `dr_audit` | 开放城市的账单金额、在网客户的电话 |
+
+后三人的 Grant 是单元格级的：同一列只在一部分行上可读（例如质检只能读服务类工单的内容），读出时其余行为 NULL。演示见 `60_scenarios.sql` 的 Q13–Q15。
+
+> 2026-12-10 新增后三人时重新签发了全部令牌（签发工具每次生成新密钥），此前的 `tokens.psql` 与 `jwks.json` 已失效。
 
 所有人都用登录账号 `telecom_app` 连接，再带上自己的令牌：人员令牌作为最终用户令牌（人直接连接），运营 agent 的令牌作为访问令牌（没有最终用户）。`telecom_app` 本身没有业务表的权限，不带令牌时在受管表上读不到数据。
 
@@ -132,7 +147,6 @@ SELECT subject, roles, claims FROM pg_context_info();
 SELECT id, name, phone, id_number, credit_score FROM customer ORDER BY id LIMIT 5;
 ```
 
-`id_number`、`credit_score` 读出为 NULL，`is_column_authorized(credit_score)` 可以区分“本来没有”和“无权读取”。
 `id_number`、`credit_score` 读出为 NULL，`is_column_authorized(credit_score)` 可以区分“本来没有”和“无权读取”。
 
 带令牌的连接上，会话状态是固定的：`SET`、`RESET`、`search_path`、`SET ROLE` 都会报错，也不能建临时表、建表或经 `dblink`、`postgres_fdw` 外连（见内核的 `context-guard` 能力）。需要的参数用连接参数 `options=-c 参数=值` 或 `ALTER ROLE telecom_app SET 参数 = 值` 预先设定。
@@ -146,7 +160,7 @@ SELECT id, name, phone, id_number, credit_score FROM customer ORDER BY id LIMIT 
 
 ## 与身份模型的衔接
 
-Grant 授给 8 个数据角色，谓词读取上下文中的 claim：
+Grant 授给 11 个数据角色。前 8 个角色的谓词读取上下文中的 claim：
 
 | 语义 | 谓词 |
 |---|---|
@@ -157,13 +171,15 @@ Grant 授给 8 个数据角色，谓词读取上下文中的 claim：
 
 以前一人一个 PG 角色、一个城市一组 Grant；现在人员差异全部由令牌的 claim 表达，换人、换网格只需重新签发令牌，不改 Grant。
 
+后 3 个角色（`dr_netopt`、`dr_qa`、`dr_audit`）的谓词有意只引用表列（如 `event_type = '数据'`、`category = '服务'`），不引用 claim，用来单独测量单元格遮蔽的开销。
+
 人员或 claim 变化后，用测试辅助程序重新签发（需要本仓库的构建目录）：
 
 ```bash
 identity_test issue identity/identities.txt identity
 ```
 
-`identity_test` 位于构建目录的 `src/test/modules/test_identity/`。签发方的 `max_token_lifetime` 登记为 2000000000 秒，演示令牌在约 63 年内有效。
+`identity_test` 位于构建目录的 `src/test/modules/test_identity/`。在 Windows 上运行时，`PATH` 需要包含构建得到的 libpq 所在目录与 OpenSSL 的 DLL 目录。每次签发都会生成新的签名密钥，所有令牌与 `jwks.json` 一起变化。签发方的 `max_token_lifetime` 登记为 2000000000 秒，演示令牌在约 63 年内有效。
 
 ### 公钥刷新（外部刷新器）
 

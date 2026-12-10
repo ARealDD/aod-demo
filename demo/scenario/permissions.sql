@@ -50,7 +50,8 @@ SELECT pg_create_trusted_issuer('https://idp.telecom.example', :'demo_jwks',
 -- 数据角色：不存在才创建（数据角色属于本库）
 SELECT format('CREATE DATA ROLE %I', r)
   FROM (VALUES ('dr_sales'), ('dr_manager'), ('dr_service'), ('dr_finance'),
-               ('dr_risk'), ('dr_dealer'), ('dr_analyst'), ('dr_ops_agent')) v(r)
+               ('dr_risk'), ('dr_dealer'), ('dr_analyst'), ('dr_ops_agent'),
+               ('dr_netopt'), ('dr_qa'), ('dr_audit')) v(r)
  WHERE NOT EXISTS (SELECT 1 FROM pg_data_roles WHERE drname = v.r)
 \gexec
 
@@ -309,5 +310,62 @@ CREATE DATA GRANT ops_ticket AS
 CREATE DATA GRANT ops_subscription AS
   SELECT (id, org_id, status)
   ON subscription TO dr_ops_agent;
+
+--
+-- 单元格级权限：同一角色在同一张表上有多条 Grant，列清单与谓词各不相同，
+-- 因此部分列只在一部分行上可读，读出时包成 CASE WHEN 谓词 THEN 列 END。
+-- 这三组谓词有意不引用 claim，便于单独测量遮蔽本身的开销（bench_identity.sh masking）。
+--
+
+-- 网络优化外包：数据事件看小区与流量，语音事件看时长；短信事件不可见，对端号码始终不可读
+CREATE DATA GRANT netopt_data AS
+  SELECT (id, subscription_id, org_id, event_time, event_type, bytes, cell_id)
+  ON usage_event WHERE (event_type = '数据')
+  TO dr_netopt;
+
+CREATE DATA GRANT netopt_voice AS
+  SELECT (id, subscription_id, org_id, event_time, event_type, duration_sec)
+  ON usage_event WHERE (event_type = '语音')
+  TO dr_netopt;
+
+-- 投诉质检：全部工单可见；内容、客户与时间只对服务类（投诉）工单可读
+CREATE DATA GRANT qa_ticket AS
+  SELECT (id, org_id, category, priority, status)
+  ON ticket TO dr_qa;
+
+CREATE DATA GRANT qa_complaint AS
+  SELECT (customer_id, content, opened_at, closed_at)
+  ON ticket WHERE (category = '服务')
+  TO dr_qa;
+
+-- 区域稽核：全省客户与账单可见；电话只对在网客户可读；
+-- 账单金额按城市逐条授权，目前开放江海、海州、临港三市
+CREATE DATA GRANT audit_customer AS
+  SELECT (id, name, city, org_id, value_tier, status)
+  ON customer TO dr_audit;
+
+CREATE DATA GRANT audit_customer_phone AS
+  SELECT (phone)
+  ON customer WHERE (status = '在网')
+  TO dr_audit;
+
+CREATE DATA GRANT audit_bill AS
+  SELECT (id, subscription_id, org_id, period, status)
+  ON bill TO dr_audit;
+
+CREATE DATA GRANT audit_bill_o01 AS
+  SELECT (amount, paid_amount)
+  ON bill WHERE (org_id IN ('O-0101', 'O-0102', 'O-0103', 'O-0104'))
+  TO dr_audit;
+
+CREATE DATA GRANT audit_bill_o02 AS
+  SELECT (amount, paid_amount)
+  ON bill WHERE (org_id IN ('O-0201', 'O-0202', 'O-0203', 'O-0204'))
+  TO dr_audit;
+
+CREATE DATA GRANT audit_bill_o03 AS
+  SELECT (amount, paid_amount)
+  ON bill WHERE (org_id IN ('O-0301', 'O-0302', 'O-0303', 'O-0304'))
+  TO dr_audit;
 
 RESET search_path;

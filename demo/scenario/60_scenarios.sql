@@ -26,6 +26,9 @@
 \set as_e10042 :demo_conn '&end_user_token=' :tok_e10042
 \set as_d10001 :demo_conn '&end_user_token=' :tok_d10001
 \set as_ops_agent :demo_conn '&identity_token=' :tok_ops_agent
+\set as_v10001 :demo_conn '&end_user_token=' :tok_v10001
+\set as_q10001 :demo_conn '&end_user_token=' :tok_q10001
+\set as_a10001 :demo_conn '&end_user_token=' :tok_a10001
 
 \echo
 \echo '== Q0 王建国连接后的上下文 =='
@@ -202,3 +205,63 @@ SELECT org_id, count(*) AS open_tickets
  LIMIT 5;
 
 SELECT count(*) AS visible_customers FROM customer;
+
+\echo
+\echo '== Q13 星联网优（网络优化外包）：同一列在不同行上可读性不同 =='
+\echo '期望：短信事件不可见；流量只在数据事件上可读，时长只在语音事件上可读；对端号码全为 NULL'
+\c :as_v10001
+SELECT event_type, count(*) AS events,
+       count(bytes) AS readable_bytes,
+       count(duration_sec) AS readable_duration,
+       count(peer_number) AS readable_peer
+  FROM usage_event
+ GROUP BY event_type
+ ORDER BY event_type;
+
+\echo '流量最高的 5 个小区（cell_id 只在数据事件上可读）'
+SELECT cell_id, round(sum(bytes) / 1048576.0, 1) AS mb
+  FROM usage_event
+ WHERE event_type = '数据'
+ GROUP BY cell_id
+ ORDER BY mb DESC
+ LIMIT 5;
+
+\echo
+\echo '== Q14 孙婷（投诉质检）：投诉工单的内容与时间可读，其他工单只见类别与状态 =='
+\echo '期望：只有服务类工单的 content 可读；is_column_authorized 区分“无权”与“本来为空”'
+\c :as_q10001
+SELECT category, count(*) AS tickets,
+       count(content) AS readable_content,
+       count(*) FILTER (WHERE is_column_authorized(content)) AS authorized_content
+  FROM ticket
+ GROUP BY category
+ ORDER BY category;
+
+\echo '“最近 5 条投诉”：ORDER BY opened_at DESC 会先返回时间被遮蔽（NULL）的非投诉工单'
+SELECT id, category, opened_at
+  FROM ticket
+ ORDER BY opened_at DESC
+ LIMIT 5;
+
+\echo '正确写法：DESC NULLS LAST（或加上 WHERE category = ''服务''）'
+SELECT id, category, opened_at
+  FROM ticket
+ ORDER BY opened_at DESC NULLS LAST
+ LIMIT 5;
+
+\echo
+\echo '== Q15 郑洁（区域稽核）：金额按城市逐条授权，电话只对在网客户可读 =='
+\echo '期望：江海、海州、临港三市有金额；另外三市账单照常计数，金额为 NULL'
+\c :as_a10001
+SELECT o.city, count(*) AS bills,
+       count(b.amount) AS readable_amount,
+       sum(b.amount) AS amount
+  FROM bill b
+  JOIN org_unit o ON o.id = b.org_id
+ GROUP BY o.city
+ ORDER BY o.city;
+
+SELECT status, count(*) AS customers, count(phone) AS readable_phones
+  FROM customer
+ GROUP BY status
+ ORDER BY status;
