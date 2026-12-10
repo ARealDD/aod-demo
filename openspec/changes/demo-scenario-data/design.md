@@ -41,13 +41,9 @@ S/M/L 由 `scale` 参数控制，默认 M。L 档建议对 `usage_event` 与 `bi
 
 ### D5：权限矩阵按 Data Role 设计
 
-客户经理、区域经理、客服、财务、风控、渠道、分析师、运营 agent 各自一组 Grant/Filter；当前内核用 PG 角色承载，命名 `dr_*`，身份模型落地后平移到 Data Role。
+客户经理、区域经理、客服、财务、风控、渠道、分析师、运营 agent 各自一组 Grant/Filter，授给 8 个数据角色 `dr_*`。
 
-当前内核的谓词可以引用 `current_user`，因此“我名下”直接写成 `owner_employee_id = current_user::text`，
-配套一个人员一个 PG 角色（`e10231` 等），人员角色是 `dr_*` 的成员。组织子树没有会话函数可用，
-按城市写成显式的 `org_id IN (…)`，一个城市一组 Grant。这就是身份模型落地后要消除的重复：
-claim 谓词写成 `owner_employee_id = claim.employee_id`、`org_id = ANY(claim.org_path)` 后，
-24 个网格角色与 6 组城市 Grant 收敛为 8 个 Data Role。
+初版实现时身份模型尚未落地，曾用一人一个 PG 角色加 `current_user`、一个城市一组显式 `org_id IN (…)` 过渡。身份模型（C1–C5）落地后，演示脚本已改为数据角色加 claim 谓词：“我名下”“本店”写成 `owner_employee_id = claim_text('sub')`、`dealer_id = claim_text('sub')`，网格写成 `org_id = claim_text('org_id')`，区域经理写成 `claim_json('org_path') ? org_id`。人员与门店不再是库内对象，以令牌进入上下文；登录账号 `telecom_app` 只负责连接和提交令牌。
 
 ### D6：保留旧系统对照
 
@@ -73,4 +69,5 @@ claim 谓词写成 `owner_employee_id = claim.employee_id`、`org_id = ANY(claim
 - [M 档生成时间与磁盘] → 提供 S 档用于日常开发；L 档单独说明分区。
 - [固定种子与 PG 版本相关] → 使用 `md5` 而非内部哈希，跨大版本稳定；校验和随基线记录。
 - [范围列冗余可能不一致] → `40_verify` 检查 `customer` 与事实表的范围列一致性，允许约 1% 历史差异。
-- [claim 谓词尚未实现] → 场景与脚本先按表列谓词演示，claim 写法记录在文档，落地后替换谓词即可。
+- [基准以属主无上下文执行] → 属主在无上下文时豁免，`BASELINE.md` 的数字不含 Data Grant 开销；带令牌的基准与“应用代人访问”的演示另立变更。
+- [L 档分区未提供] → 转为已知限制，随带令牌的基准一并处理。

@@ -27,14 +27,14 @@
 ## 5. 权限场景
 
 - [x] 5.1 权限脚本：按矩阵创建 `dr_sales`、`dr_manager`、`dr_service`、`dr_finance`、`dr_risk`、`dr_dealer`、`dr_analyst`、`dr_ops_agent`，登记对应 Grant 与 Filter。
-- [x] 5.2 当前内核用范围列与专用角色近似人行级范围；文档中保留 claim 谓词写法，身份模型落地后替换。
+- [x] 5.2 人行级范围：初版用范围列与专用 PG 角色过渡；身份模型落地后改为数据角色与 claim 谓词（由 identity-authorization 同步完成）。
 - [x] 5.3 NL2SQL 问题库脚本：Q1–Q8 各一条查询，附预期遮蔽结果与 `is_column_authorized` 标记。
 - [x] 5.4 写路径用例：本人客户可写、他人客户 0 行、整行引用报错、后置条件拒绝、聚合忽略遮蔽值。
 
 ## 6. 性能验证
 
 - [x] 6.1 `50_benchmark.sql`：8 条基准查询，覆盖人行级扫描、月聚合、三表关联、长文本、JSONB、数组、旧系统文本日期、并发会话。
-- [ ] 6.2 L 档分区变体：`usage_event` 与 `bill` 按月分区，提供与非分区的计划对比。
+- [x] 6.2 L 档分区变体：本变更不实现，转为已知限制（design.md 风险一节），随带令牌的基准另立变更处理。
 - [x] 6.3 记录 M 档生成耗时、磁盘占用、p50/p95、扫描行数与索引命中，形成基线文档。
 
 ## 7. 验证与交付
@@ -42,8 +42,8 @@
 - [x] 7.1 在 PG 18.6 的 demo 实例上从空库重建 S 档与 M 档，`40_verify` 全部通过。
 - [x] 7.2 在同一 `seed` 下重复生成，行数与校验和一致。
 - [x] 7.3 编写 `demo/scenario/README.md`：前置条件、重建命令、档位说明、权限演练顺序。
-- [ ] 7.4 全量回归不受影响：`meson test --suite setup --suite regress` 通过。
-      注：构建目录当前被并行的身份模型改动占用，待其完成后补跑。
+- [x] 7.4 全量回归不受影响：`meson test --suite setup --suite regress` 通过。
+      （身份模型 C1–C5 落地后补跑，setup + regress 4/4 通过。）
 
 ## Workflow follow-up
 
