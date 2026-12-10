@@ -9,7 +9,7 @@
 ## 前置条件
 
 - PostgreSQL 18.6 的 data grant 分支（本仓库构建产物）；
-- 当前用户能创建 schema 与角色；
+- 当前用户是超级用户（要创建登录账号、登记受信签发方）；
 - `psql` 在 PATH 中，连接参数用 `PGHOST`、`PGPORT`、`PGUSER`、`PGPASSWORD`。
 
 ## 一键重建
@@ -38,7 +38,7 @@ Windows PowerShell：
 | `30_legacy.sql` | 旧系统导入表、PG GRANT + RLS 对照、数据质量异常 |
 | `25_indexes.sql` | 数据写完后统一建索引 |
 | `40_verify.sql` | 行数、校验和、归属一致性检查 |
-| `permissions.sql` | 角色与 Data Grant |
+| `permissions.sql` | 受信签发方、数据角色、登录账号与 Data Grant |
 
 ## 规模
 
@@ -70,10 +70,10 @@ psql -d telecom_demo -f 40_verify.sql
 ### 只重建权限
 
 ```bash
-psql -d telecom_demo -f permissions.sql
+psql -d telecom_demo -v scenario_dir="$PWD" -f permissions.sql
 ```
 
-脚本先删除本场景的 Data Grant 与角色，再重建，可重复执行。
+`scenario_dir` 是本目录的绝对路径：服务端从 `identity/jwks.json` 读取演示 IdP 的公钥。脚本先删除本场景的 Data Grant 并重新登记签发方，数据角色和登录账号不存在才创建，可重复执行。
 
 ### 验证
 
@@ -102,43 +102,52 @@ CREATE TABLE usage_event_part (LIKE usage_event INCLUDING ALL) PARTITION BY RANG
 
 ## 演示人物
 
-| 角色 | 员工/门店 | 岗位 | 关注点 |
-|---|---|---|---|
-| `e10231` | 王建国 | 江北网格客户经理 | 自己名下客户 |
-| `e10005` | 李国强 | 江海市区域经理 | 全市各网格 |
-| `e10011` | 陈敏 | 省公司财务 | 账单、回款、欠费 |
-| `e10023` | 周晓燕 | 江北网格客服 | 工单与联系方式 |
-| `e10031` | 赵磊 | 省公司风控 | 信用分与欠费 |
-| `d10001` | 周氏通讯江北店 | 合作门店 | 本店订单与佣金 |
-| `e10042` | 林悦 | 省公司数据分析 | 聚合指标 |
-| `dr_ops_agent` | — | 运营 agent | 监控与聚合 |
+人员不是库内对象。每人一个令牌，由演示 IdP（`https://idp.telecom.example`）签发，清单在 [`identity/identities.txt`](identity/identities.txt)，签发结果在 `identity/tokens.psql`。
+
+| 令牌 | 员工/门店 | 岗位 | 数据角色 | 关注点 |
+|---|---|---|---|---|
+| `e10231` | 王建国 | 江北网格客户经理 | `dr_sales` | 自己名下客户 |
+| `e10005` | 李国强 | 江海市区域经理 | `dr_manager` | 全市各网格 |
+| `e10011` | 陈敏 | 省公司财务 | `dr_finance` | 账单、回款、欠费 |
+| `e10023` | 周晓燕 | 江北网格客服 | `dr_service` | 工单与联系方式 |
+| `e10031` | 赵磊 | 省公司风控 | `dr_risk` | 信用分与欠费 |
+| `d10001` | 周氏通讯江北店 | 合作门店 | `dr_dealer` | 本店订单与佣金 |
+| `e10042` | 林悦 | 省公司数据分析 | `dr_analyst` | 聚合指标 |
+| `ops_agent` | — | 运营 agent | `dr_ops_agent` | 监控与聚合 |
+
+所有人都用登录账号 `telecom_app` 连接，再带上自己的令牌：人员令牌作为最终用户令牌（人直接连接），运营 agent 的令牌作为访问令牌（没有最终用户）。`telecom_app` 本身没有业务表的权限，不带令牌时在受管表上读不到数据。
 
 ```sql
-SET ROLE e10231;
+\ir identity/tokens.psql
+\c postgresql:///telecom_demo?host=localhost&user=telecom_app&end_user_token=:tok_e10231
+SELECT subject, roles, claims FROM pg_context_info();
 SELECT id, name, phone, id_number, credit_score FROM customer ORDER BY id LIMIT 5;
-RESET ROLE;
 ```
 
 `id_number`、`credit_score` 读出为 NULL，`is_column_authorized(credit_score)` 可以区分“本来没有”和“无权读取”。
 
 ## 与身份模型的衔接
 
-当前内核的谓词只能引用表列与会话函数，因此：
+Grant 授给 8 个数据角色，谓词读取上下文中的 claim：
 
-- “我名下”写成 `owner_employee_id = current_user::text`，最高效的做法是一个人员一个角色；
-- 组织子树写成显式 `org_id IN (...)`，一个城市一组 Grant；
-- 渠道写成 `dealer_id = current_user::text`。
+| 语义 | 谓词 |
+|---|---|
+| 我名下 | `owner_employee_id = claim_text('sub')` |
+| 本店 | `dealer_id = claim_text('sub')` |
+| 本网格 | `org_id = claim_text('org_id')` |
+| 组织子树（区域经理） | `claim_json('org_path') ? org_id` |
 
-身份模型落地后，这些谓词改为引用令牌 claim，例如：
+以前一人一个 PG 角色、一个城市一组 Grant；现在人员差异全部由令牌的 claim 表达，换人、换网格只需重新签发令牌，不改 Grant。
 
-```sql
-CREATE DATA GRANT sales_customer AS
-  SELECT (id, name, phone, address, segment, value_tier, status)
-  ON customer WHERE (owner_employee_id = claim.employee_id)
-  TO dr_sales;
+人员或 claim 变化后，用测试辅助程序重新签发（需要本仓库的构建目录）：
+
+```bash
+identity_test issue identity/identities.txt identity
 ```
 
-角色数从“一人一角色 + 一城一组”收敛为 8 个 Data Role，`permissions.sql` 中的 Grant 结构保持不变。
+`identity_test` 位于构建目录的 `src/test/modules/test_identity/`。签发方的 `max_token_lifetime` 登记为 2000000000 秒，演示令牌在约 63 年内有效。
+
+旧系统表 `legacy.customer_legacy` 仍用 PG 的 GRANT 与 RLS 授权（`owner_code = current_user`），作为兼容层的对照，不受 Data Grant 约束。
 
 ## 已知取舍
 

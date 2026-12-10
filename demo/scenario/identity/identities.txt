@@ -1,0 +1,23 @@
+# 星海通信演示场景的身份清单
+#
+# 由 identity_test issue 读取，签发 tokens.psql 与 jwks.json：
+#   identity_test issue identities.txt .
+# 令牌有效期约 63 年；人员变化后重新签发并提交两个输出文件。
+#
+# 人员令牌作为最终用户令牌提交（人直接连接）；运营 agent 的令牌作为
+# 访问令牌提交（没有最终用户）。
+#   sub       员工号或门店号，“我名下”“本店”谓词按它判断
+#   org_id    所在网格
+#   org_path  可见的组织子树（区域经理）
+
+iss https://idp.telecom.example
+aud telecom
+
+token e10231 {"sub":"e10231","name":"王建国","roles":["dr_sales"],"org_id":"O-0101"}
+token e10005 {"sub":"e10005","name":"李国强","roles":["dr_manager"],"org_id":"O-01","org_path":["O-01","O-0101","O-0102","O-0103","O-0104"]}
+token e10011 {"sub":"e10011","name":"陈敏","roles":["dr_finance"]}
+token e10023 {"sub":"e10023","name":"周晓燕","roles":["dr_service"],"org_id":"O-0101"}
+token e10031 {"sub":"e10031","name":"赵磊","roles":["dr_risk"]}
+token e10042 {"sub":"e10042","name":"林悦","roles":["dr_analyst"]}
+token d10001 {"sub":"d10001","name":"周氏通讯江北店","roles":["dr_dealer"]}
+token ops_agent {"sub":"ops-agent","client_id":"ops-monitor","roles":["dr_ops_agent"]}

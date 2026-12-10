@@ -222,37 +222,37 @@ demo/scenario/
 
 | 主体（Data Role） | 行范围 | 可读列示例 | 遮蔽列 | 可写 | 演示点 |
 |---|---|---|---|---|---|
-| 客户经理 `dr_sales` | `owner_employee_id = claim.employee_id` | 客户姓名、电话、地址、套餐、账单金额、月用量、本人工单 | 身份证、信用分、成本、佣金 | 客户联系方式、工单备注 | 一条 Grant 服务全体客户经理 |
-| 区域经理 `dr_manager` | `org_id = ANY(claim.org_path)` | 同上 + 回款、毛利 | 身份证、银行卡 | — | 组织子树、聚合对比 |
+| 客户经理 `dr_sales` | `owner_employee_id = claim_text('sub')` | 客户姓名、电话、地址、套餐、账单金额、月用量、本人工单 | 身份证、信用分、成本、佣金 | 客户联系方式、工单备注 | 一条 Grant 服务全体客户经理 |
+| 区域经理 `dr_manager` | `claim_json('org_path') ? org_id` | 同上 + 回款、毛利 | 身份证、银行卡 | — | 组织子树、聚合对比 |
 | 客服 `dr_service` | 本网格工单 | 联系方式、工单内容 | 金额、信用分、身份证 | 工单处理 | Filter 去掉金额列 |
 | 财务 `dr_finance` | 全省 | 账单、缴费、订单金额 | 电话、地址、身份证、工单内容 | 缴费登记 | 列级 + 写后置条件 |
 | 风控 `dr_risk` | 全省 | 信用分、欠费、账龄 | 电话、地址、营销标签 | — | 敏感列的反向组合 |
-| 渠道 `dr_dealer` | `dealer_id = claim.dealer_id` | 本店订单、佣金、客户姓名 | 身份证、其他门店、成本 | 订单 | 外部主体 + 共享实例 |
+| 渠道 `dr_dealer` | `dealer_id = claim_text('sub')` | 本店订单、佣金、客户姓名 | 身份证、其他门店、成本 | 订单 | 外部主体 + 共享实例 |
 | 分析师 `dr_analyst` | 聚合 | 套餐、用量、收入（无客户列） | 全部客户标识 | — | 只给非敏感维度 |
 | 运营 agent `dr_ops_agent` | 监控与聚合 | 用量趋势、告警 | 客户明细 | — | 自治 agent（E8） |
 | DBA 阿杰 | 全部 | 全部 | — | DDL | 属主豁免与治理 |
 
 ### 4.2 Grant 示意
 
-以下写法按身份模型落地后的 claim 谓词表达；当前内核的谓词只引用表列，演示阶段可用“一网格一角色”近似。
+谓词用 `claim_text(key)`、`claim_json(key)` 读取上下文中的 claim（见 `scenario/permissions.sql`）。
 
 ```sql
 -- 客户经理：自己名下客户，身份证号永远不可读
 CREATE DATA GRANT sales_customer AS
   SELECT (id, name, phone, address, segment, value_tier, status)
-  ON customer WHERE (owner_employee_id = claim.employee_id)
+  ON customer WHERE (owner_employee_id = claim_text('sub'))
   TO dr_sales;
 
 -- 区域经理：本组织子树，含回款
 CREATE DATA GRANT manager_bill AS
   SELECT (id, customer_id, period, amount, paid_amount, status)
-  ON bill WHERE (org_id = ANY(claim.org_path))
+  ON bill WHERE (claim_json('org_path') ? org_id)
   TO dr_manager;
 
 -- 客服：本网格工单，金额列不进列清单
 CREATE DATA GRANT service_ticket AS
   SELECT (id, customer_id, category, status, content, opened_at)
-  ON ticket WHERE (org_id = claim.org_id)
+  ON ticket WHERE (org_id = claim_text('org_id'))
   TO dr_service;
 
 -- 分析师：只有维度与状态，没有客户标识
@@ -312,7 +312,7 @@ CREATE DATA GRANT FILTER analyst_ticket AS
 驱动带令牌执行
       │
       ▼
-owner = claim.employee_id；phone 可读；id_number → NULL
+owner = claim_text('sub')；phone 可读；id_number → NULL
       │
       ▼
 结果表 + 遮蔽标记 → 应用展示

@@ -19,6 +19,7 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "access/parallel.h"
 #include "access/table.h"
 #include "catalog/indexing.h"
 #include "catalog/pg_context.h"
@@ -1515,11 +1516,28 @@ identity_transaction_end(void)
 }
 
 /*
+ * In a parallel worker: whether the leader's transaction has a context.
+ * Workers do not carry the tokens; they only need to know that the leader's
+ * privileges come from a context, so that their own permission checks skip
+ * the same relations as the leader's.  Grant predicates are rewritten in
+ * the leader, and claim functions are not parallel safe.
+ */
+static bool parallel_context_active = false;
+
+void
+identity_set_parallel_context(bool active)
+{
+	parallel_context_active = active;
+}
+
+/*
  * identity_context_active -- does the current transaction have a context?
  */
 bool
 identity_context_active(void)
 {
+	if (IsParallelWorker())
+		return parallel_context_active;
 	return context_in_xact && current_identity.active;
 }
 

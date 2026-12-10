@@ -26,6 +26,7 @@
 #include "catalog/pg_enum.h"
 #include "catalog/storage.h"
 #include "commands/async.h"
+#include "commands/identity.h"
 #include "commands/vacuum.h"
 #include "executor/execParallel.h"
 #include "libpq/libpq.h"
@@ -92,6 +93,7 @@ typedef struct FixedParallelState
 	int			sec_context;
 	bool		session_user_is_superuser;
 	bool		role_is_superuser;
+	bool		identity_context_active;
 	PGPROC	   *parallel_leader_pgproc;
 	pid_t		parallel_leader_pid;
 	ProcNumber	parallel_leader_proc_number;
@@ -345,6 +347,7 @@ InitializeParallelDSM(ParallelContext *pcxt)
 	fps->session_user_id = GetSessionUserId();
 	fps->outer_user_id = GetCurrentRoleId();
 	GetUserIdAndSecContext(&fps->current_user_id, &fps->sec_context);
+	fps->identity_context_active = identity_context_active();
 	fps->session_user_is_superuser = GetSessionUserIsSuperuser();
 	fps->role_is_superuser = current_role_is_superuser;
 	GetTempNamespaceState(&fps->temp_namespace_id,
@@ -1531,6 +1534,9 @@ ParallelWorkerMain(Datum main_arg)
 	 * restricted context.)
 	 */
 	SetUserIdAndSecContext(fps->current_user_id, fps->sec_context);
+
+	/* the leader's identity context decides which privileges are checked */
+	identity_set_parallel_context(fps->identity_context_active);
 
 	/* Restore temp-namespace state to ensure search path matches leader's. */
 	SetTempNamespaceState(fps->temp_namespace_id,

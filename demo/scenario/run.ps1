@@ -8,7 +8,7 @@
 #   .\run.ps1 L 42 my_db      # L 档，指定库名
 #
 # 连接参数沿用 libpq 环境变量（PGHOST、PGPORT、PGUSER、PGPASSWORD）。
-# 需要 PG 18.6 的 data grant 分支，且当前用户能建 schema 与角色。
+# 需要 PG 18.6 的 data grant 分支（含身份模型），且当前用户是超级用户。
 #
 param(
     [string]$Scale = 'M',
@@ -40,7 +40,7 @@ if ($LASTEXITCODE -ne 0) {
 foreach ($f in @('00_schema.sql', '05_comments.sql', '10_dimensions.sql', '20_generate.sql',
                  '30_legacy.sql', '25_indexes.sql', '40_verify.sql', 'permissions.sql')) {
     Write-Host "== $f"
-    & $Psql -X -q -v ON_ERROR_STOP=1 -d $Db -v cust=$Cust -v seed=$Seed -f (Join-Path $Dir $f)
+    & $Psql -X -q -v ON_ERROR_STOP=1 -d $Db -v cust=$Cust -v seed=$Seed -v scenario_dir=$Dir -f (Join-Path $Dir $f)
     if ($LASTEXITCODE -ne 0) { throw "failed: $f" }
 }
 

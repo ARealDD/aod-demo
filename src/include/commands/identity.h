@@ -21,6 +21,7 @@ extern void identity_transaction_statement(void);
 extern void identity_transaction_end(void);
 
 extern bool identity_context_active(void);
+extern void identity_set_parallel_context(bool active);
 extern List *get_identity_role_oids(void);
 extern const char *identity_content_id(void);
 

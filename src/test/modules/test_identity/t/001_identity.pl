@@ -681,6 +681,22 @@ $node->safe_psql(
 }
 
 ###########################################################################
+# Parallel workers check privileges again when they start; they must skip
+# the same relations as the leader.  regress_reader has no privilege on
+# id_dg: only the context grants access.
+###########################################################################
+
+$out = session(
+	qq{
+	SET access -
+	SQL SET debug_parallel_query = on
+	SQL SELECT count(*) FROM id_dg
+},
+	user => 'regress_reader');
+like($out, qr/RES TUPLES 1\nROW 2\n$/,
+	'parallel workers follow the context when checking privileges');
+
+###########################################################################
 # Requirement: tokens only through the protocol -- the libpq keywords also
 # apply when psql reconnects with \connect (asynchronous connection).
 ###########################################################################

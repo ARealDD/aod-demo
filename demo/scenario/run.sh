@@ -9,7 +9,7 @@
 #   ./run.sh L 42 my_db      # L 档，指定库名
 #
 # 连接参数沿用 libpq 环境变量（PGHOST、PGPORT、PGUSER、PGPASSWORD）。
-# 需要 PG 18.6 的 data grant 分支，且当前用户能建 schema 与角色。
+# 需要 PG 18.6 的 data grant 分支（含身份模型），且当前用户是超级用户。
 #
 set -euo pipefail
 
@@ -26,6 +26,9 @@ case "$SCALE" in
 esac
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+# the server reads identity/jwks.json: give it a native path (Git Bash on Windows)
+SCENARIO_DIR="$DIR"
+if command -v cygpath >/dev/null 2>&1; then SCENARIO_DIR="$(cygpath -m "$DIR")"; fi
 export PGOPTIONS="-c client_min_messages=warning"
 
 echo "== scale=$SCALE cust=$CUST seed=$SEED db=$DB"
@@ -38,7 +41,7 @@ fi
 run() {
   echo "== $1"
   "$PSQL" -X -q -v ON_ERROR_STOP=1 -d "$DB" \
-    -v cust="$CUST" -v seed="$SEED" -f "$DIR/$1"
+    -v cust="$CUST" -v seed="$SEED" -v scenario_dir="$SCENARIO_DIR" -f "$DIR/$1"
 }
 
 run 00_schema.sql

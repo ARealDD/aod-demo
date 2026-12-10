@@ -47,8 +47,8 @@
 ## 8. 规格、文档与迁移
 
 - [ ] 8.1 把增量同步进主规格 `data-grant` 与 `identity`，更新两边的"已知限制"：非表对象仍按账号权限、外键与物化视图刷新维持现状、未校验 key 的谓词静默为 NULL。
-- [ ] 8.2 迁移说明：`data_grants_only` 语义变化、存量 Grant 清空后按数据角色重建、强制开关默认关闭。
-- [ ] 8.3 演示脚本与场景数据改为数据角色 + 令牌形态。
+- [x] 8.2 迁移说明：`data_grants_only` 语义变化、存量 Grant 清空后按数据角色重建、强制开关默认关闭。
+- [x] 8.3 演示脚本与场景数据改为数据角色 + 令牌形态。
 
 ## 9. 测试
 
@@ -67,6 +67,9 @@
 - [x] 10.5 超级用户检查移入建立上下文的事务内。原先在事务外调用 `superuser()`，缓存失效时读目录触发断言（`relcache.c`，进程异常退出）。验证：TAP 计划缓存用例不再崩溃。
 - [x] 10.6 计划缓存在每次重新改写时更新记录的内容 ID（原先只在首次记录，A→B→A 切换时复用了 B 下的改写结果）。内容 ID 存放在查询树的内存上下文中，随查询树释放。验证：TAP "prepared statements and PL/pgSQL plans follow the identity context"。
 - [x] 10.7 回归测试改用固定测试令牌（`src/test/regress/data/datagrant_{jwks,tokens}.json`，由 `identity_test regress` 生成，到期约在 2090 年）和登录角色 `regress_dg_app`。该角色由 pg_regress 的 `--create-role` 创建（Windows 临时实例用 SSPI，只放行这里声明的角色）。原计划缓存一段移到 TAP。
+
+- [x] 10.8 并行 worker 的表权限检查跟随 leader 的上下文：`FixedParallelState` 增加“有上下文”标志。原先 worker 在启动时按账号重新检查表权限，引用不到上下文，演示中财务的并行查询报 permission denied。验证：TAP "parallel workers follow the context when checking privileges"（`debug_parallel_query = on`）。
+- [x] 10.9 演示场景改为身份模型形态：8 个数据角色、登录账号 `telecom_app`、演示 IdP 与令牌（`demo/scenario/identity/`，由新增的 `identity_test issue` 按清单签发），谓词改用 claim；`60_scenarios.sql` 用令牌连接执行，新增 Q0（查看上下文）与 Q12（运营 agent）。验证：S 档重建后 Q0–Q12 与脚本中写的期望一致，`permissions.sql` 可重复执行。
 
 ## 验证记录（实现阶段）
 
