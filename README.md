@@ -152,7 +152,7 @@ res = PQexec(conn, "SELECT ...");
 SQL：
 
 ```sql
-CREATE [OR REPLACE] DATA ROLE 名称;
+CREATE DATA ROLE 名称;                    -- 不支持 OR REPLACE
 DROP DATA ROLE [IF EXISTS] 名称;           -- 仍持有 Grant 时报错
 SELECT * FROM pg_data_roles;
 
@@ -212,5 +212,5 @@ ALTER DATABASE 库 SET data_grants_mandatory = on;   -- 所有业务表受管
 - `identity-model-requirements.md` —— 身份模型需求草案（E1–E20、缺口 G1–G6）。
 - `demo/scenario/README.md` —— 演示场景：数据生成、权限、令牌与公钥刷新。
 - `openspec/changes/` —— 已归档和进行中的变更。
-- `HANDOVER.md` —— 构建环境与命令、代码地图、工作约定和待办。
+- `HANDOVER-agent-oauth.md` —— 部署交接：OAuth 服务、JWKS 刷新器、数据库与 Agent CLI 的配置，以及验证清单与排查。
 - `../research/pg-demo/datagrant-cell-design.md` —— 设计与实现说明。
