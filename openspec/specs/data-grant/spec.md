@@ -4,7 +4,7 @@
 
 Data Grant 在 PostgreSQL 内核中按"操作 × 列 × 行谓词"授权，实现单元格级访问控制：受限用户只能读写被授权的行和单元格，无权读取的单元格读出为 NULL。
 
-本文件是 Data Grant 全部外部可见行为的需求基线，自成一体，不依赖其他文档；实现与测试以本文件为准，行为变更通过 OpenSpec 变更流程修改本文件。当前用户即当前数据库角色，包括通过角色成员关系继承的身份。
+本文件是 Data Grant 全部外部可见行为的需求基线，自成一体，不依赖其他文档；实现与测试以本文件为准，行为变更通过 OpenSpec 变更流程修改本文件。Grant 授给数据角色；会话的判定身份是其身份上下文中的已启用数据角色集，上下文由连接提交的令牌建立（见 `identity` 规格）。
 
 ## 记号
 
@@ -18,7 +18,8 @@ Data Grant 在 PostgreSQL 内核中按"操作 × 列 × 行谓词"授权，实�
 | V_c^op(r) | 单元格条件：∨{ Pᵢ(r) \| c ∈ Cᵢ^op }；op = SELECT 且 c 不在 ∩ⱼ C'ⱼ 中时恒为假 |
 | o、n | 一行修改前的旧值、修改后的新值 |
 | W | 写语句的写入列集（见需求"写入列集"） |
-| 受限用户 | 在开启了 `data_grants_only` 的表上，既非超级用户也非表属主的用户 |
+| 受限用户 | 在受管表（开启了 `data_grants_only`，或数据库级强制开关打开时的业务表）上受 Data Grant 约束的会话：有上下文的会话；没有上下文时，既非超级用户也非表属主的用户 |
+| u | 上下文的主体标识为 u、已启用角色集包含 Grant 被授予者的会话 |
 
 ## 示例数据
 
@@ -35,7 +36,7 @@ Data Grant 在 PostgreSQL 内核中按"操作 × 列 × 行谓词"授权，实�
 | 5 | NULL | 1 | a5 | b5 | c5 |
 | 6 | 1 | -1 | a6 | NULL | c6 |
 
-**示例 B**：表 `emp(id, owner, phone, salary)`，行 1 属于 u，行 2 属于别人。Grant 授给 PUBLIC：`SELECT (id, owner, phone), UPDATE (phone, owner)`，谓词 `owner = current_user`。
+**示例 B**：表 `emp(id, owner, phone, salary)`，行 1 属于 u，行 2 属于别人。Grant 授给 u 的数据角色：`SELECT (id, owner, phone), UPDATE (phone, owner)`，谓词 `owner = claim_text('sub')`。
 
 **示例 C**：表 `dg_w(id, k, c1, c2)`，受限用户 u 有：
 - g1 = `SELECT (id, c1, c2), UPDATE (id, c1, c2)`，谓词 `c1 > 10`；
@@ -46,12 +47,13 @@ Data Grant 在 PostgreSQL 内核中按"操作 × 列 × 行谓词"授权，实�
 ## Requirements
 
 ### Requirement: Grant 的组成
-一条 Grant SHALL 由被授予者、目标表、操作清单和一个行谓词组成。操作清单中的每个操作 MAY 各带列清单；同一条 Grant 的所有操作 SHALL 共用这一个谓词。
+一条 Grant SHALL 由被授予者、目标表、操作清单和一个行谓词组成。被授予者 SHALL 是数据角色。操作清单中的每个操作 MAY 各带列清单；同一条 Grant 的所有操作 SHALL 共用这一个谓词。
 
 #### Scenario: 一条 Grant 带两种操作
-- **WHEN** 表属主登记 `pg_create_data_grant('own', 'emp', 'public', 'SELECT (id, owner, phone), UPDATE (phone, owner)', 'owner = current_user')`
+- **GIVEN** 数据角色 analyst 已存在
+- **WHEN** 表属主登记 `CREATE DATA GRANT g ON emp AS SELECT (id, owner, phone), UPDATE (phone, owner) WHERE (owner = claim_text('sub')) TO analyst`
 - **THEN** 系统记录两个操作：SELECT 覆盖 id、owner、phone，UPDATE 覆盖 owner、phone
-- **AND** 两个操作使用同一个谓词 `owner = current_user`
+- **AND** 两个操作使用同一个谓词
 
 ### Requirement: Filter 只作用于 SELECT
 一条 Filter SHALL 由被授予者、目标表、保留列和行谓词组成，只作用于 SELECT。Filter MUST NOT 单独授予任何权限，只收窄 Grant 授予的 SELECT 范围。
@@ -87,13 +89,35 @@ Data Grant 在 PostgreSQL 内核中按"操作 × 列 × 行谓词"授权，实�
 - **WHEN** 示例 A 的用户 u 读取行 5（x 为 NULL，y = 1）
 - **THEN** b 被遮蔽为 NULL，c 返回 c5
 
-### Requirement: 当前用户
-当前用户 SHALL 是当前数据库角色，包括通过角色成员关系继承的身份；授给 PUBLIC 的 Grant SHALL 对所有人适用。
+### Requirement: 判定身份
+上下文存在时，判定身份 SHALL 是上下文中的已启用角色集；Data Grant 只对被授予者在这个集合中的条目生效。上下文不存在时，角色集为空，Data Grant 一律不命中。
+
+`session_user`、`current_user`、数据库角色之间的成员关系 MUST NOT 参与 Data Grant 的判定。`PUBLIC` 不再作为被授予者，系统 MUST NOT 提供"对所有人生效"的 Data Grant。
 
 #### Scenario: 通过角色成员关系获得 Grant
-- **GIVEN** 表上有授给角色 mgr 的 Grant `SELECT`（全部列、无谓词），角色 boss 是 mgr 的成员
-- **WHEN** boss 查询该表
-- **THEN** 返回全部行和全部列的原值
+- **GIVEN** 数据库角色 boss 是 mgr 的成员，表上有授给数据角色 mgr 的 Grant，上下文中的角色集不含 mgr
+- **WHEN** boss 在上下文内查询该表
+- **THEN** 不命中 mgr 的 Grant，返回 0 行
+
+#### Scenario: 角色集命中
+- **GIVEN** 上下文中的已启用角色集为 {analyst}，表上有授给 analyst 的 Grant
+- **WHEN** 在上下文内查询该表
+- **THEN** 按该 Grant 的行列条件返回
+
+#### Scenario: 角色集不含被授予者
+- **GIVEN** 表上有授给 analyst 的 Grant，上下文中的角色集为 {op_agent}
+- **WHEN** 在上下文内查询该表
+- **THEN** 返回 0 行，不因为连接账号是 analyst 而放行
+
+#### Scenario: 没有上下文
+- **GIVEN** 表上有授给 analyst 的 Grant
+- **WHEN** 在没有上下文的连接上查询该表
+- **THEN** Data Grant 不命中，结果与"没有 Grant"相同
+
+#### Scenario: 连接账号的成员关系不参与
+- **GIVEN** 连接账号是数据库角色 boss，boss 是 mgr 的成员；上下文中的角色集不含任何被授予者
+- **WHEN** 在上下文内查询表
+- **THEN** 不因为 boss 继承了 mgr 的权限而命中授给 mgr 的 Grant
 
 ### Requirement: 单元格能否执行操作
 单元格 (r, c) 能否执行 op SHALL 由 R^op(r) 与 V_c^op(r) 共同决定。
@@ -103,11 +127,21 @@ Data Grant 在 PostgreSQL 内核中按"操作 × 列 × 行谓词"授权，实�
 - **THEN** r1 为真，r2 为假
 
 ### Requirement: 登记 Grant
-系统 SHALL 提供 `CREATE [OR REPLACE] DATA GRANT 名称 AS 操作清单 ON 表 [WHERE (谓词)] TO 被授予者[, …]` 登记 Grant。被授予者为角色名或 `PUBLIC`；谓词括在圆括号中；省略 `WHERE` 表示谓词恒真。执行者 MUST 是表属主或超级用户。
+系统 SHALL 提供 `CREATE [OR REPLACE] DATA GRANT 名称 AS 操作清单 ON 表 [WHERE (谓词)] TO 被授予者[, …]` 登记 Grant。被授予者 SHALL 是数据角色的名称，在数据角色命名空间内解析；数据库角色名与 `PUBLIC` SHALL 被拒绝。谓词括在圆括号中；省略 `WHERE` 表示谓词恒真。执行者 MUST 是表属主或超级用户。
 
 #### Scenario: 使用默认参数
+- **GIVEN** 数据角色 mgr 已存在
 - **WHEN** 表属主执行 `CREATE DATA GRANT g_mgr AS SELECT ON dg_t TO mgr`
 - **THEN** mgr 可以读取全部行、全部列
+
+#### Scenario: 被授予者是数据库角色
+- **GIVEN** 数据库角色 regress_user 存在，且没有同名数据角色
+- **WHEN** 执行 `CREATE DATA GRANT g AS SELECT ON t TO regress_user`
+- **THEN** 报错提示数据角色不存在，表和已有 Grant 不受影响
+
+#### Scenario: 被授予者是 PUBLIC
+- **WHEN** 执行 `CREATE DATA GRANT g AS SELECT ON t TO PUBLIC`
+- **THEN** 报错，`PUBLIC` 不再是允许的被授予者
 
 ### Requirement: 操作清单的写法
 操作清单 SHALL 采用 `操作 [ (列, …) | (ALL COLUMNS EXCEPT 列, …) ] [, …]` 的形式，紧跟在 `AS` 之后。操作为 SELECT、INSERT、UPDATE、DELETE，不区分大小写；列名规则同 SQL 标识符，可以加双引号。不符合写法时 MUST 报语法错误。
@@ -136,11 +170,42 @@ DELETE MUST NOT 带列清单；同一操作 MUST NOT 在清单中出现两次；
 - **THEN** 登记分别报错：DELETE 不能带列清单、操作重复、列不存在、系统列不能使用
 
 ### Requirement: 谓词的约束
-谓词 MUST 是单个布尔表达式，只能引用本表的列，MUST NOT 包含子查询、volatile 函数、聚合函数、窗口函数。违反时登记 SHALL 报错。
+谓词 MUST 是单个布尔表达式，只能引用本表的列、常量、`claim_text`、`claim_json` 以及不违反下列限制的普通函数，MUST NOT 包含子查询、volatile 函数、聚合函数、窗口函数。违反时登记 SHALL 报错。
 
 #### Scenario: 不允许的谓词
 - **WHEN** 谓词为 `x > (SELECT 0)`、`x > random()`、`count(*) > 0`，或紧跟谓词后带有额外语句、子句
 - **THEN** 登记报错，表和已有 Grant 不受影响
+
+#### Scenario: 引用 claim
+- **WHEN** 谓词为 `region = claim_text('region')`
+- **THEN** 登记成功
+
+### Requirement: 谓词读取上下文 claim
+系统 SHALL 提供 `claim_text(key)` 与 `claim_json(key)` 两个函数，供 Data Grant 谓词读取上下文中的 claim。
+
+- `claim_text(key)` SHALL 按 `claims ->> key` 求值，`claim_json(key)` SHALL 按 `claims -> key` 求值；
+- 只读生效令牌中已纳入上下文的 claim；访问令牌的 claim 在带最终用户令牌时不可见；
+- 没有上下文、key 不在纳入清单、或 claim 不存在时，两者都返回 NULL；
+- 两者 MUST 标记为 `STABLE` 且不参与并行执行；
+- 对所有人可执行，不暴露原始令牌。
+
+#### Scenario: 读取 claim
+- **GIVEN** 上下文中的 claim 为 `{"sub": "wang", "region": "east"}`
+- **WHEN** 执行 `SELECT claim_text('region'), claim_json('region')`
+- **THEN** 返回 `east` 与 `"east"`
+
+#### Scenario: claim 缺失
+- **WHEN** 执行 `SELECT claim_text('missing')`
+- **THEN** 返回 NULL
+
+#### Scenario: 没有上下文
+- **WHEN** 在没有上下文的连接上执行 `SELECT claim_text('region')`
+- **THEN** 返回 NULL
+
+#### Scenario: 应用 claim 不可见
+- **GIVEN** 请求同时带有访问令牌与最终用户令牌，访问令牌有 claim `tier = gold`，最终用户令牌没有
+- **WHEN** 执行 `SELECT claim_text('tier')`
+- **THEN** 返回 NULL
 
 ### Requirement: 登记 Filter
 系统 SHALL 提供 `CREATE [OR REPLACE] DATA GRANT FILTER 名称 AS SELECT [ (保留列, …) ] ON 表 [WHERE (谓词)] TO 被授予者[, …]` 登记 Filter。不写列清单时 SHALL 保留全部列；`()` 时 SHALL 一列都不保留。Filter 只作用于 SELECT，不单独授权。
@@ -175,8 +240,8 @@ Grant、Filter 的登记和删除 SHALL 立即生效：已缓存的执行计划�
 - **WHEN** 表属主删除 G2 后，u 再次执行该预备语句
 - **THEN** 只返回行 1、3、6，c 全部为 NULL
 
-### Requirement: 依赖对象变化后的行为
-Grant 和 Filter SHALL 依赖所在的表、谓词引用的对象（列、函数、运算符、类型等）、列清单中的列（包括 `ALL COLUMNS EXCEPT` 所列的列）以及被授予的角色（PUBLIC 除外）。删除被依赖的列或函数 MUST 报错并指出依赖它的 Grant；带 CASCADE 时整条 Grant 的全部操作 SHALL 一并删除。谓词引用的列 MUST NOT 修改类型。被授予者仍持有 Grant 时 `DROP ROLE` MUST 报错，`DROP OWNED BY` SHALL 删除授给该角色的 Grant。
+### Requirement: 依赖对象与数据角色变化后的行为
+Grant 和 Filter SHALL 依赖所在的表、谓词引用的对象（列、函数、运算符、类型等）、列清单中的列（包括 `ALL COLUMNS EXCEPT` 所列的列）以及被授予的数据角色。删除被依赖的列或函数 MUST 报错并指出依赖它的 Grant；带 CASCADE 时整条 Grant 的全部操作 SHALL 一并删除。谓词引用的列 MUST NOT 修改类型。被授予的数据角色仍持有 Grant 时 `DROP DATA ROLE` MUST 报错；删除该角色的 Grant 之后才能删除角色。数据库角色的删除与 `DROP OWNED BY` MUST NOT 影响任何 Grant。
 
 #### Scenario: 谓词列被删除
 - **GIVEN** 表 `dg_s(id, k, v, w)` 上有 Grant g3 = `SELECT (id, v)`，谓词 `k > 0`
@@ -206,65 +271,122 @@ Grant 和 Filter SHALL 依赖所在的表、谓词引用的对象（列、函数
 - **WHEN** 删除函数 f（不带 CASCADE）
 - **THEN** 报错并指出依赖它的 Grant；带 CASCADE 时该 Grant 被删除
 
-#### Scenario: 被授予角色被删除
-- **WHEN** 删除一个持有 Grant 的角色
-- **THEN** 报错 `role … cannot be dropped because some objects depend on it`，DETAIL 列出 `target of data grant … on table …`；`pg_datagrant` 不变
+#### Scenario: 被授予的数据角色被删除
+- **GIVEN** 数据角色 dg_dep 持有 Grant dep_d
+- **WHEN** 执行 `DROP DATA ROLE dg_dep`
+- **THEN** 报错 `cannot drop data role "dg_dep" because data grants depend on it`，`pg_datagrant` 不变
+- **AND** 删除 dep_d 之后，`DROP DATA ROLE dg_dep` 成功
 
-#### Scenario: DROP OWNED 删除角色的 Grant
-- **GIVEN** 角色 r 持有 Grant gr，同一张表上还有授给 PUBLIC 的 Grant gp 和授给其他角色的 Grant go
-- **WHEN** 执行 `DROP OWNED BY r` 后再 `DROP ROLE r`
-- **THEN** gr 被删除，gp、go 保留，`DROP ROLE r` 成功
+#### Scenario: 数据库角色的变化不影响 Grant
+- **WHEN** 删除一个数据库角色，或执行 `DROP OWNED BY` 该角色
+- **THEN** 所有 Grant 与 Filter 保持不变
 
 #### Scenario: Filter 同样适用
-- **WHEN** 删除 Filter 的谓词或保留列引用的列，或删除 Filter 的被授予角色
+- **WHEN** 删除 Filter 的谓词或保留列引用的列，或删除 Filter 的被授予数据角色
 - **THEN** 行为与 Grant 相同
 
 ### Requirement: 启用开关
-表选项 `data_grants_only` 开启后，Data Grant SHALL 生效；关闭时，表 SHALL 保持 PG 原有行为。
+表选项 `data_grants_only` 的含义 SHALL 是：该表只按上下文判定，账号的表权限与 RLS 不再生效。没有上下文时，该表上的 Data Grant 不命中，读取返回 0 行，写入按"没有对应 Grant"报错。
+
+未带该标签的表，在数据库级强制开关关闭时 SHALL 保持 PG 原有行为，不参与 Data Grant。
+
+#### Scenario: 带标签的表只认上下文
+- **GIVEN** 示例 A 的表开启了 `data_grants_only`，连接账号有 SELECT 权限与 Grant
+- **WHEN** 在没有上下文的连接上执行 `SELECT count(*)`
+- **THEN** 返回 0 行
 
 #### Scenario: 未开启时不生效
-- **WHEN** 示例 A 的表登记了 Grant 但未开启 `data_grants_only`，用户 u 执行 `SELECT count(*)`
+- **WHEN** 示例 A 的表登记了 Grant 但未开启 `data_grants_only`，强制开关关闭，用户 u 执行 `SELECT count(*)`
 - **THEN** 结果为 6
 
+### Requirement: 数据库级强制开关
+系统 SHALL 提供数据库级布尔开关 `data_grants_mandatory`，默认关闭，只有超级用户能修改。打开时，所有业务表 SHALL 按 `data_grants_only` 表的规则判定；关闭时，只有带该标签的表受管。系统目录与系统函数不受开关影响。
+
+#### Scenario: 打开后所有业务表受管
+- **GIVEN** 开关打开，表 dg_t 没有 `data_grants_only` 标签
+- **WHEN** 在上下文内查询 dg_t，上下文角色集没有任何对应 Grant
+- **THEN** 返回 0 行
+
+#### Scenario: 默认关闭
+- **GIVEN** 开关未设置
+- **WHEN** 查询未打标签的表
+- **THEN** 按账号的 `GRANT` 与 RLS 判定，与 Data Grant 无关
+
 ### Requirement: 豁免
-超级用户和表属主 MUST NOT 受 Data Grant 约束。
+没有上下文时，超级用户与表属主 MUST NOT 受 Data Grant 约束；经普通视图访问时，按视图属主判断是否豁免。上下文存在时 MUST NOT 有任何豁免：属主在受管表上同样只按上下文的角色集与 claim 判定，切换到对象属主（`SECURITY DEFINER` 函数、普通视图等）也不改变这一点。
+
+无上下文时的属主豁免是暂定规则，最终语义待定。
 
 #### Scenario: 表属主读取
-- **WHEN** 示例 A 的表属主执行 `SELECT *`
+- **GIVEN** 表带有 `data_grants_only` 标签
+- **WHEN** 表属主在没有上下文的连接上执行 `SELECT *`
 - **THEN** 返回全部 6 行的原值
 
+#### Scenario: 超级用户读取
+- **WHEN** 超级用户执行 `SELECT *`
+- **THEN** 返回全部 6 行的原值
+
+#### Scenario: 属主在上下文内
+- **GIVEN** 表属主创建了上下文，角色集为 {analyst}，表上有授给 analyst 的部分列 Grant
+- **WHEN** 属主在上下文内查询
+- **THEN** 看到的是被授予的列与行，而不是全部原值
+
+#### Scenario: 超级用户属主的 SECURITY DEFINER 函数
+- **GIVEN** 超级用户创建了执行 `SELECT count(*)` 的 `SECURITY DEFINER` 函数，上下文角色集的 Grant 只命中部分行
+- **WHEN** 在上下文内调用该函数
+- **THEN** 结果是被授予的行数，不因函数属主是超级用户而豁免
+
 ### Requirement: 与 PG 表权限和 RLS 共存
-PG 原有的表权限 SHALL 照常检查：受限用户仍需持有对应的 `GRANT SELECT/INSERT/UPDATE/DELETE`。表上同时开启 RLS 时，RLS 策略 SHALL 与 Data Grant 同时生效（取且）。
+未受管的表 SHALL 照常检查 PG 表权限与 RLS。受管表在上下文存在时，SHALL 跳过账号的表权限、列权限与 RLS 策略，判定只来自 Data Grant；表与 RLS 的存在 MUST NOT 产生额外的放行或拦截。
 
 #### Scenario: 缺少表权限
-- **WHEN** 受限用户有 Data Grant 但没有表的 SELECT 权限，执行查询
+- **WHEN** 表未打标签、强制开关关闭，账号没有 SELECT 权限
 - **THEN** 报错 `permission denied for table`
 
+#### Scenario: 受管表跳过账号权限
+- **GIVEN** 表打了标签，账号没有任何表权限，上下文中有对应 Grant
+- **WHEN** 在上下文内查询
+- **THEN** 正常返回被授予的行与列，不报权限错误
+
 #### Scenario: 与 RLS 叠加
-- **WHEN** Data Grant 允许读取全部行，RLS 策略只允许 `id = 1`
-- **THEN** 受限用户只看到行 1
+- **GIVEN** 受管表上定义了只允许 `id = 1` 的 RLS 策略，Data Grant 允许全部行
+- **WHEN** 在上下文内查询
+- **THEN** 返回全部被授予的行，RLS 策略不参与
+
+### Requirement: 系统对象的例外
+上下文存在时，`pg_catalog`、`information_schema` 命名空间下的关系与 `pg_catalog` 中的函数 SHALL 始终可读、可执行，不受 Data Grant 与强制开关的约束。其他 schema 中的业务对象按本规格判定。
+
+#### Scenario: 系统目录可读
+- **GIVEN** 上下文中的角色集没有任何 Grant，强制开关打开
+- **WHEN** 查询 `pg_class` 或调用 `current_database()`
+- **THEN** 正常返回，不报错、不遮蔽
 
 ### Requirement: 经视图访问时的身份
-经普通视图访问时，SHALL 按视图属主计算（属主豁免时不受约束）；经 security_invoker 视图访问时，SHALL 按调用者计算，读和写都一样。
+上下文存在时，经视图访问 SHALL 按上下文判定：普通视图与 `security_invoker` 视图都按查询者的上下文改写底层表，视图属主不参与。视图本身的 SELECT 权限在上下文内 SHALL 跳过。没有上下文时，按原有规则（普通视图按属主、`security_invoker` 视图按调用者）。
 
 #### Scenario: 两种视图
-- **WHEN** 示例 A 的表属主建普通视图和 security_invoker 视图，u 分别查询
-- **THEN** 经普通视图看到全部原值，经 security_invoker 视图看到与直接查表相同的遮蔽结果
+- **GIVEN** 表属主建普通视图和 `security_invoker` 视图，上下文角色集有部分列的 Grant
+- **WHEN** 在上下文内分别查询两个视图
+- **THEN** 两者都只返回被授予的列与行，与直接查表相同
 
 ### Requirement: 函数内部的查询
-函数内部执行的查询 SHALL 按函数执行时的身份计算：SECURITY DEFINER 函数按函数属主计算，属主为豁免用户时不受约束；其他函数按调用者计算。
+上下文存在时，函数内部执行的查询 SHALL 按上下文判定，与函数的 `SECURITY DEFINER` 属性及属主无关。函数的 EXECUTE 权限仍按账号检查。没有上下文时，按原有规则（`SECURITY DEFINER` 函数按属主，其他按调用者）。
 
 #### Scenario: 两种函数
-- **GIVEN** 表有 2 行，受限用户的 SELECT Grant 谓词只命中其中 1 行；表属主创建了执行 `SELECT count(*)` 的 SECURITY DEFINER 函数和普通函数
-- **WHEN** 受限用户直接查询，并分别调用两个函数
-- **THEN** 结果依次为 1、2、1
+- **GIVEN** 表有 2 行，上下文角色集的 Grant 只命中其中 1 行；表属主创建了执行 `SELECT count(*)` 的 `SECURITY DEFINER` 函数和普通函数
+- **WHEN** 在上下文内分别调用两个函数
+- **THEN** 结果都是 1
 
 ### Requirement: 计划缓存
-同一个预备语句或缓存计划，在切换当前角色后、或在 Grant、Filter、表选项变化后，SHALL 在下次执行时重新改写。
+同一个预备语句或缓存计划，在当前内容 ID 变化后、切换当前角色后、或在 Grant、Filter、表选项变化后，SHALL 在下次执行时重新改写。内容 ID 相同、当前角色相同的执行 SHALL 复用计划。
 
 #### Scenario: 切换角色
-- **WHEN** 同一个预备语句先由表属主执行、再 `SET ROLE` 为 u 执行
-- **THEN** 前者返回原值，后者返回遮蔽结果
+- **WHEN** 同一个预备语句先在表属主下执行、再 `SET ROLE` 为 u 执行，两次都没有上下文
+- **THEN** 两次都不命中 Data Grant，结果与没有 Grant 时相同
+
+#### Scenario: 切换身份
+- **GIVEN** 同一个预备语句，先在角色集为 {analyst} 的上下文中执行，再在角色集为 {op_agent} 的上下文中执行
+- **THEN** 第二次按 op_agent 的 Grant 重新改写，不使用第一次的计划
 
 ### Requirement: 行可见性
 受限用户 SHALL 只看到 R^SELECT 为真的行。用户在该表上没有任何 SELECT Grant 时，查询 SHALL 返回 0 行而不报错。
@@ -614,11 +736,12 @@ TRUNCATE MUST NOT 受 Data Grant 约束，只由 PG 的 TRUNCATE 权限控制。
 - **THEN** 两个被授予者的行一并删除
 
 ### Requirement: 查看 Grant 与 Filter
-系统 SHALL 提供 `pg_data_grants` 视图，每个（名称、被授予者、操作）一行，列出 schema、表、名称、类型（GRANT 或 FILTER）、被授予者、操作、列清单、列清单是否为排除式、谓词文本。视图对所有人可读，与 `pg_policies` 相同。`\d+ 表` SHALL 列出该表上的 Grant 和 Filter。
+系统 SHALL 提供 `pg_data_grants` 视图，每个（名称、被授予者、操作）一行，列出 schema、表、名称、类型（GRANT 或 FILTER）、被授予者、操作、列清单、列清单是否为排除式、谓词文本。被授予者 SHALL 显示数据角色名。视图对所有人可读，与 `pg_policies` 相同。`\d+ 表` SHALL 列出该表上的 Grant 和 Filter。
 
 #### Scenario: 查询视图
-- **WHEN** 对一条 `SELECT (ALL COLUMNS EXCEPT ssn), UPDATE (note)` 谓词 `region = 'east'` 的 Grant 查询 `pg_data_grants`
-- **THEN** 返回两行：SELECT 一行（列清单为 `{ssn}`、排除式为真），UPDATE 一行（列清单为 `{note}`、排除式为假），谓词文本为 `region = 'east'::text`
+- **GIVEN** 一条授给数据角色 analyst 的 Grant
+- **WHEN** 查询 `pg_data_grants`
+- **THEN** 被授予者一列为 `analyst`
 
 #### Scenario: \d+ 列出授权
 - **WHEN** 执行 `\d+ 表`
@@ -637,7 +760,12 @@ TRUNCATE MUST NOT 受 Data Grant 约束，只由 PG 的 TRUNCATE 权限控制。
 
 - 唯一键、外键检查按原始数据进行，不受 Data Grant 约束；插入或修改失败可能反映出不可见的数据是否存在。
 - 系统统计视图和 EXPLAIN 的行数估计基于原始数据；需求"条件改写回原列"生效时，规划器直接用原始列的统计信息估算条件的选择率。
-- 角色成员关系变化后，已缓存的执行计划不会自动重新改写；只有切换当前角色，或者 Grant、Filter、表选项变化时才重新改写。
+- 已缓存的执行计划在内容 ID、当前角色、`data_grants_mandatory`，或 Grant、Filter、表选项变化时重新改写；令牌的角色集在签发时确定，数据角色本身没有成员关系。
 - 需求"条件改写回原列"生效时，按索引查找会先访问不可读的行再过滤掉，查询耗时可能有细微差别。
 - `pg_dump` 不导出 Grant 和 Filter；恢复后，启用了 `data_grants_only` 的表上受限用户查不到数据。
 - 本特性加入依赖管理之前登记的 Grant 和 Filter 没有依赖记录，删除相关列、函数或角色不会受阻，需要删除后重新登记。
+- 上下文内只有表按 Data Grant 判定；函数的 EXECUTE、序列、类型等非表对象仍按连接账号的权限检查。
+- 外键检查与物化视图刷新不按上下文判定，仍按原始数据与属主权限进行。
+- 登记谓词时不校验 `claim_text`、`claim_json` 引用的 key 是否在签发方的纳入清单中；key 不在清单中时谓词按 NULL 求值。
+- 引用 claim 的谓词使查询不能并行执行（claim 函数不参与并行）。
+- 没有上下文时表属主豁免是暂定规则，最终语义待定。

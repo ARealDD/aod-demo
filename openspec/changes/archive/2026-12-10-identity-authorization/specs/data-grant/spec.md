@@ -172,7 +172,56 @@
 - **WHEN** 执行 `\d+ 表`
 - **THEN** 在 Policies 段之后列出该表上的 Grant 和 Filter，每个名称与被授予者一行
 
+## REMOVED Requirements
+
+### Requirement: 依赖对象变化后的行为
+
 ## ADDED Requirements
+
+### Requirement: 依赖对象与数据角色变化后的行为
+Grant 和 Filter SHALL 依赖所在的表、谓词引用的对象（列、函数、运算符、类型等）、列清单中的列（包括 `ALL COLUMNS EXCEPT` 所列的列）以及被授予的数据角色。删除被依赖的列或函数 MUST 报错并指出依赖它的 Grant；带 CASCADE 时整条 Grant 的全部操作 SHALL 一并删除。谓词引用的列 MUST NOT 修改类型。被授予的数据角色仍持有 Grant 时 `DROP DATA ROLE` MUST 报错；删除该角色的 Grant 之后才能删除角色。数据库角色的删除与 `DROP OWNED BY` MUST NOT 影响任何 Grant。
+
+#### Scenario: 谓词列被删除
+- **GIVEN** 表 `dg_s(id, k, v, w)` 上有 Grant g3 = `SELECT (id, v)`，谓词 `k > 0`
+- **WHEN** 表属主执行 `ALTER TABLE dg_s DROP COLUMN k`
+- **THEN** 报错 `cannot drop column k of table dg_s because other objects depend on it`，DETAIL 为 `data grant g3 on table dg_s depends on column k of table dg_s`，表和 Grant 都不变
+
+#### Scenario: 带 CASCADE 删除谓词列
+- **WHEN** 表属主执行 `ALTER TABLE dg_s DROP COLUMN k CASCADE`
+- **THEN** 列 k 被删除，提示 `drop cascades to data grant g3 on table dg_s`，`pg_datagrant` 中不再有 g3 的任何操作
+
+#### Scenario: 列清单中的列被删除
+- **GIVEN** Grant `SELECT (id, note), UPDATE (note)`，另一条 Grant `SELECT (ALL COLUMNS EXCEPT ssn)`
+- **WHEN** 表属主分别删除 note 和 ssn（不带 CASCADE）
+- **THEN** 两次都报错并指出依赖它的 Grant；带 CASCADE 时对应的整条 Grant 被删除
+
+#### Scenario: 修改列类型
+- **WHEN** 表属主修改谓词引用的列的类型
+- **THEN** 报错 `cannot alter type of a column used in a data grant predicate`
+- **AND** 只出现在列清单中的列可以修改类型，Grant 不变
+
+#### Scenario: 修改列名
+- **WHEN** 表属主修改谓词或列清单中的列的名称
+- **THEN** 修改成功，Grant 照常生效
+
+#### Scenario: 谓词使用的函数被删除
+- **GIVEN** Grant 的谓词为 `f(k)`
+- **WHEN** 删除函数 f（不带 CASCADE）
+- **THEN** 报错并指出依赖它的 Grant；带 CASCADE 时该 Grant 被删除
+
+#### Scenario: 被授予的数据角色被删除
+- **GIVEN** 数据角色 dg_dep 持有 Grant dep_d
+- **WHEN** 执行 `DROP DATA ROLE dg_dep`
+- **THEN** 报错 `cannot drop data role "dg_dep" because data grants depend on it`，`pg_datagrant` 不变
+- **AND** 删除 dep_d 之后，`DROP DATA ROLE dg_dep` 成功
+
+#### Scenario: 数据库角色的变化不影响 Grant
+- **WHEN** 删除一个数据库角色，或执行 `DROP OWNED BY` 该角色
+- **THEN** 所有 Grant 与 Filter 保持不变
+
+#### Scenario: Filter 同样适用
+- **WHEN** 删除 Filter 的谓词或保留列引用的列，或删除 Filter 的被授予数据角色
+- **THEN** 行为与 Grant 相同
 
 ### Requirement: 数据库级强制开关
 系统 SHALL 提供数据库级布尔开关 `data_grants_mandatory`，默认关闭，只有超级用户能修改。打开时，所有业务表 SHALL 按 `data_grants_only` 表的规则判定；关闭时，只有带该标签的表受管。系统目录与系统函数不受开关影响。
