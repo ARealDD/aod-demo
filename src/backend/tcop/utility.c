@@ -39,6 +39,7 @@
 #include "commands/event_trigger.h"
 #include "commands/explain.h"
 #include "commands/extension.h"
+#include "commands/identity.h"
 #include "commands/lockcmds.h"
 #include "commands/matview.h"
 #include "commands/policy.h"
@@ -514,6 +515,9 @@ ProcessUtility(PlannedStmt *pstmt,
 	Assert(pstmt->commandType == CMD_UTILITY);
 	Assert(queryString != NULL);	/* required as of 8.4 */
 	Assert(qc == NULL || qc->commandTag == CMDTAG_UNKNOWN);
+
+	/* a connection that carries tokens only reads and writes data */
+	identity_check_utility(pstmt->utilityStmt);
 
 	/*
 	 * We provide a function hook variable that lets loadable plugins get

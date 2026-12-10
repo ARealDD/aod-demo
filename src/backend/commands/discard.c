@@ -65,6 +65,12 @@ DiscardAll(bool isTopLevel)
 	 */
 	PreventInTransactionBlock(isTopLevel, "DISCARD ALL");
 
+	/*
+	 * Drop the identity context first: the session state below is reset
+	 * outside of it (a context freezes session parameters).
+	 */
+	clear_identity_tokens();
+
 	/* Closing portals might run user-defined code, so do that first. */
 	PortalHashTableDeleteAll();
 	SetPGVariable("session_authorization", NIL, false);
@@ -75,5 +81,4 @@ DiscardAll(bool isTopLevel)
 	ResetPlanCache();
 	ResetTempTableNamespace();
 	ResetSequenceCaches();
-	clear_identity_tokens();
 }

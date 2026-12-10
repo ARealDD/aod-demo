@@ -144,6 +144,7 @@ test: fast_default
 
 # data grants (cell-level access control); creates roles, so run alone
 test: datagrant
+test: context_guard
 
 # data roles; creates roles, so run alone
 test: data_role

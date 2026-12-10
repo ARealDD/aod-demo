@@ -40,6 +40,7 @@
 #error "libpq may not be used code directly built into the backend"
 #endif
 
+#include "commands/identity.h"
 #include "libpq-fe.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
@@ -130,6 +131,9 @@ libpqsrv_disconnect(PGconn *conn)
 static inline void
 libpqsrv_connect_prepare(void)
 {
+	/* a connection that carries identity tokens cannot open another one */
+	identity_check_outbound_connection();
+
 	/*
 	 * We must obey fd.c's limit on non-virtual file descriptors.  Assume that
 	 * a PGconn represents one long-lived FD.  (Doing this here also ensures

@@ -105,6 +105,9 @@ sub session
 	my $connstr = $node->connstr('postgres');
 	# a superuser cannot establish a context; use an ordinary login account
 	$connstr .= " user=" . (defined $params{user} ? $params{user} : 'app');
+	# session parameters have to be set before the connection: a context
+	# freezes them
+	$connstr .= " options='" . $params{options} . "'" if defined $params{options};
 
 	my $in = script_input($script);
 	my ($out, $err) = ('', '');
@@ -689,10 +692,10 @@ $node->safe_psql(
 $out = session(
 	qq{
 	SET access -
-	SQL SET debug_parallel_query = on
 	SQL SELECT count(*) FROM id_dg
 },
-	user => 'regress_reader');
+	user => 'regress_reader',
+	options => '-c debug_parallel_query=on');
 like($out, qr/RES TUPLES 1\nROW 2\n$/,
 	'parallel workers follow the context when checking privileges');
 
@@ -713,6 +716,52 @@ like($out, qr/RES TUPLES 1\nROW 2\n$/,
 		"\\c $uri\nSELECT subject FROM pg_context_info();");
 	$stdout =~ s/\r//g;
 	is($stdout, 'wang', '\connect with identity_token establishes a context');
+}
+
+###########################################################################
+# Requirement: a context cannot open another database connection
+###########################################################################
+
+$node->safe_psql('postgres',
+	'CREATE EXTENSION dblink; CREATE EXTENSION postgres_fdw;');
+$node->safe_psql('postgres', sprintf(q{
+	CREATE SERVER id_loop FOREIGN DATA WRAPPER postgres_fdw
+	  OPTIONS (host '127.0.0.1', port '%d', dbname 'postgres');
+	CREATE USER MAPPING FOR app SERVER id_loop OPTIONS (user 'app', password 'x');
+	CREATE FOREIGN TABLE id_loop_t (id int) SERVER id_loop;
+	GRANT SELECT ON id_loop_t TO app;
+}, $node->port));
+
+{
+	# a password in the string satisfies dblink's own non-superuser check;
+	# the connection is never made
+	my $connstr = sprintf('host=127.0.0.1 port=%d dbname=postgres user=app password=x',
+						  $node->port);
+
+	$out = session(qq{
+	SET access -
+	SQL SELECT dblink_connect('$connstr')
+});
+	like($out,
+		qr/ERR .*database connection cannot be established within an identity context/,
+		'dblink cannot connect within a context');
+
+	$out = session(qq{
+	SET access -
+	SQL SELECT count(*) FROM id_loop_t
+});
+	like($out,
+		qr/ERR .*database connection cannot be established within an identity context/,
+		'a foreign table cannot be read within a context');
+
+	# without a context, server-side connections still work
+	my $dbl = $node->safe_psql('postgres', qq{
+	SELECT dblink_connect('$connstr');
+	SELECT dblink_disconnect();
+});
+	$dbl =~ s///g;
+	is($dbl, "OK
+OK", 'dblink connects without a context');
 }
 
 $node->stop;

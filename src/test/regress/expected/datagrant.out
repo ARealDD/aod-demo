@@ -39,6 +39,9 @@ SELECT current_user AS dg_su,
 \set as_boss :as_app '&identity_token=' :dg_tok_boss
 \set as_none :as_app '&identity_token=' :dg_tok_none
 \set as_multi :as_app '&identity_token=' :dg_tok_multi
+-- planner settings come with the connection: a context freezes parameters
+\set as_user_seqoff :as_user '&options=-c%20enable_seqscan%3Doff'
+\set as_user_nloff :as_user '&options=-c%20enable_nestloop%3Doff'
 CREATE TABLE dg_t (id int PRIMARY KEY, x int, y int, a text, b text, c text);
 INSERT INTO dg_t VALUES
   (1,  1, -1, 'a1', 'b1', 'c1'),
@@ -413,18 +416,11 @@ SELECT * FROM dg_u ORDER BY b NULLS FIRST;
  zz
 (5 rows)
 
+-- temporary objects are refused within a context (see context_guard)
 CREATE TEMP TABLE dg_copy AS SELECT * FROM dg_t;
-SELECT * FROM dg_copy ORDER BY id;
- id | x | y | a  | b  | c  
-----+---+---+----+----+----
-  1 |   |   | a1 | b1 | 
-  2 |   |   | a2 |    | c2
-  3 |   |   | a3 | b3 | c3
-  5 |   |   | a5 |    | c5
-  6 |   |   | a6 |    | 
-(5 rows)
-
-DROP TABLE dg_copy;
+ERROR:  CREATE TABLE AS is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
 COPY dg_t TO stdout;
 1	\N	\N	a1	b1	\N
 2	\N	\N	a2	\N	c2
@@ -497,7 +493,9 @@ ERROR:  data role "regress_dg_app" does not exist
 -- only the table owner (or a superuser) can register
 \c :as_user
 CREATE DATA GRANT bad AS SELECT ON dg_t TO dg_user;
-ERROR:  must be owner of table dg_t
+ERROR:  CREATE DATA GRANT is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
 \c :as_su
 -- Multiple grantees, OR REPLACE and the catalog view
 CREATE DATA ROLE dg_multi;
@@ -1090,7 +1088,7 @@ SELECT s.v FROM (SELECT CASE WHEN k > 0 THEN v END AS v FROM dg_plain) s WHERE s
 (1 row)
 
 -- the index on the raw column is used; the column condition stays a filter
-SET enable_seqscan = off;
+\c :as_user_seqoff
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b = 'b1';
                   QUERY PLAN                  
 ----------------------------------------------
@@ -1181,9 +1179,8 @@ EXPLAIN (COSTS OFF) SELECT s.v FROM (SELECT CASE WHEN k > 0 THEN v END AS v FROM
    Filter: (CASE WHEN (k > 0) THEN v ELSE NULL::text END = 'b1'::text)
 (3 rows)
 
-RESET enable_seqscan;
 -- IN (subquery): the semijoin condition is on the raw column (OPT-4)
-SET enable_nestloop = off;
+\c :as_user_nloff
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b IN (SELECT b FROM dg_u);
                         QUERY PLAN                        
 ----------------------------------------------------------
@@ -1195,7 +1192,7 @@ EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b IN (SELECT b FROM dg_u);
                Filter: ((x > 0) AND ((x > 0) OR (y > 0)))
 (6 rows)
 
-RESET enable_nestloop;
+\c :as_user
 -- only the operator sees the raw value: other arguments stay masked (OPT-3)
 SELECT id FROM dg_t WHERE b = dg_echo(c) ORDER BY id;
 NOTICE:  echo saw <NULL>
@@ -1327,10 +1324,13 @@ SELECT id, v, ctid IS NOT NULL AS has_ctid FROM dg_lk ORDER BY id FOR UPDATE;
 
 -- TRUNCATE is controlled by the table privilege only
 TRUNCATE dg_lk;
+ERROR:  TRUNCATE TABLE is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
 SELECT count(*) FROM dg_lk;
  count 
 -------
-     0
+     1
 (1 row)
 
 \c :as_su

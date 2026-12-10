@@ -42,6 +42,7 @@
 #include "catalog/objectaccess.h"
 #include "catalog/pg_largeobject.h"
 #include "libpq/libpq-fs.h"
+#include "commands/identity.h"
 #include "miscadmin.h"
 #include "storage/large_object.h"
 #include "utils/acl.h"
@@ -173,6 +174,12 @@ Oid
 inv_create(Oid lobjId)
 {
 	Oid			lobjId_new;
+
+	/* a large object is a database object: no new ones in a context */
+	if (identity_context_active())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("large objects cannot be created within an identity context")));
 
 	/*
 	 * Create a new largeobject with empty data pages
@@ -311,6 +318,11 @@ int
 inv_drop(Oid lobjId)
 {
 	ObjectAddress object;
+
+	if (identity_context_active())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("large objects cannot be dropped within an identity context")));
 
 	/*
 	 * Delete any comments and dependencies on the large object

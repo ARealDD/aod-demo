@@ -125,6 +125,9 @@ SELECT id, name, phone, id_number, credit_score FROM customer ORDER BY id LIMIT 
 ```
 
 `id_number`、`credit_score` 读出为 NULL，`is_column_authorized(credit_score)` 可以区分“本来没有”和“无权读取”。
+`id_number`、`credit_score` 读出为 NULL，`is_column_authorized(credit_score)` 可以区分“本来没有”和“无权读取”。
+
+带令牌的连接上，会话状态是固定的：`SET`、`RESET`、`search_path`、`SET ROLE` 都会报错，也不能建临时表、建表或经 `dblink`、`postgres_fdw` 外连（见内核的 `context-guard` 能力）。需要的参数用连接参数 `options=-c 参数=值` 或 `ALTER ROLE telecom_app SET 参数 = 值` 预先设定。
 
 ## 与身份模型的衔接
 

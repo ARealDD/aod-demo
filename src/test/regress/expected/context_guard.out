@@ -1,0 +1,297 @@
+--
+-- CONTEXT_GUARD
+-- A connection that carries identity tokens only reads and writes data:
+-- utility statements outside a whitelist, session parameter changes,
+-- WITH HOLD cursors, two-phase commit, large object creation and outbound
+-- connections are refused.  See the context-guard capability.
+--
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set cg_jwks 'file://' :abs_srcdir '/data/datagrant_jwks.json'
+\set cg_tokens :abs_srcdir '/data/datagrant_tokens.json'
+SELECT pg_create_trusted_issuer('https://regress.example.com', :'cg_jwks',
+       'regress', 'roles', 'sub', 2000000000, ARRAY['sub'], NULL);
+ pg_create_trusted_issuer 
+--------------------------
+ 
+(1 row)
+
+CREATE DATA ROLE dg_user;
+CREATE TABLE cg_t (id int, note text);
+INSERT INTO cg_t VALUES (1, 'n1'), (2, 'n2');
+GRANT SELECT, INSERT ON cg_t TO PUBLIC;
+CREATE MATERIALIZED VIEW cg_mv AS SELECT 1 AS a;
+CREATE FUNCTION cg_fn() RETURNS text LANGUAGE sql SET search_path = pg_catalog
+  AS $$ SELECT current_setting('search_path') $$;
+SELECT current_user AS cg_su, t->>'user' AS cg_tok
+  FROM (SELECT pg_read_file(:'cg_tokens')::jsonb AS t) s \gset
+\set cg_conn 'postgresql:///' :DBNAME '?host=' :HOST '&port=' :PORT '&user=regress_dg_app'
+\set as_su :cg_conn '&user=' :cg_su
+\set as_app :cg_conn
+\set as_cg :cg_conn '&identity_token=' :cg_tok
+\set as_cg_seqoff :as_cg '&options=-c%20enable_seqscan%3Doff'
+\c :as_cg
+SELECT subject, roles FROM pg_context_info();
+     subject     |   roles   
+-----------------+-----------
+ regress_dg_user | {dg_user}
+(1 row)
+
+-- Whitelisted: queries and data modification
+SELECT * FROM cg_t ORDER BY id;
+ id | note 
+----+------
+  1 | n1
+  2 | n2
+(2 rows)
+
+INSERT INTO cg_t VALUES (3, 'n3');
+SELECT count(*) FROM cg_t;
+ count 
+-------
+     3
+(1 row)
+
+-- Whitelisted: session control
+BEGIN;
+SHOW search_path;
+   search_path   
+-----------------
+ "$user", public
+(1 row)
+
+SET TRANSACTION READ ONLY;
+COMMIT;
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SHOW transaction_isolation;
+ transaction_isolation 
+-----------------------
+ repeatable read
+(1 row)
+
+COMMIT;
+PREPARE q AS SELECT id FROM cg_t ORDER BY id;
+EXECUTE q;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+DEALLOCATE q;
+BEGIN;
+DECLARE c CURSOR FOR SELECT id FROM cg_t ORDER BY id;
+FETCH ALL FROM c;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+COMMIT;
+BEGIN;
+LOCK TABLE cg_t IN ACCESS SHARE MODE;
+COMMIT;
+COPY (SELECT 1) TO STDOUT;
+1
+COPY cg_t FROM stdin;
+COPY cg_t (id) TO STDOUT;
+1
+2
+3
+4
+-- Not whitelisted: schema and administration
+CREATE TABLE cg_x (a int);
+ERROR:  CREATE TABLE is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+CREATE TEMP TABLE cg_tmp AS SELECT 1;
+ERROR:  CREATE TABLE AS is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+SELECT 1 AS a INTO cg_into;
+ERROR:  SELECT INTO is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+EXPLAIN (ANALYZE, COSTS OFF) CREATE TABLE cg_ex AS SELECT 1;
+ERROR:  CREATE TABLE AS is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+DO $$ BEGIN EXECUTE 'CREATE TABLE cg_do (a int)'; END $$;
+ERROR:  CREATE TABLE is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+CONTEXT:  SQL statement "CREATE TABLE cg_do (a int)"
+PL/pgSQL function inline_code_block line 1 at EXECUTE
+VACUUM cg_t;
+ERROR:  VACUUM is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+ANALYZE cg_t;
+ERROR:  ANALYZE is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+TRUNCATE cg_t;
+ERROR:  TRUNCATE TABLE is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+LOAD 'cg_nosuchmodule';
+ERROR:  LOAD is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+LISTEN cg_channel;
+ERROR:  LISTEN is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+NOTIFY cg_channel;
+ERROR:  NOTIFY is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+CHECKPOINT;
+ERROR:  CHECKPOINT is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+CREATE DATA ROLE cg_x;
+ERROR:  CREATE DATA ROLE is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+COMMENT ON TABLE cg_t IS 'x';
+ERROR:  COMMENT is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+REFRESH MATERIALIZED VIEW cg_mv;
+ERROR:  REFRESH MATERIALIZED VIEW is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+COPY cg_t TO '/nonexistent/cg.txt';
+ERROR:  COPY is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+-- Parameters are frozen
+SET search_path = public;
+ERROR:  SET is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+SET enable_seqscan = off;
+ERROR:  SET is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+SET LOCAL work_mem = '64MB';
+ERROR:  SET is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+SELECT set_config('work_mem', '64MB', false);
+ERROR:  parameter "work_mem" cannot be changed within an identity context
+HINT:  Set it in the connection options or with ALTER ROLE ... SET.
+RESET ALL;
+ERROR:  RESET is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+RESET ROLE;
+ERROR:  RESET is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+SET ROLE regress_dg_app;
+ERROR:  SET is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+SET SESSION AUTHORIZATION regress_dg_app;
+ERROR:  SET is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
+ERROR:  SET is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+SHOW work_mem;
+ work_mem 
+----------
+ 4MB
+(1 row)
+
+SHOW search_path;
+   search_path   
+-----------------
+ "$user", public
+(1 row)
+
+-- Parameters given with the connection are in place
+\c :as_cg_seqoff
+SHOW enable_seqscan;
+ enable_seqscan 
+----------------
+ off
+(1 row)
+
+\c :as_cg
+-- A function's own SET clause is allowed and restored on return
+SELECT cg_fn();
+   cg_fn    
+------------
+ pg_catalog
+(1 row)
+
+SHOW search_path;
+   search_path   
+-----------------
+ "$user", public
+(1 row)
+
+-- WITH HOLD cursors and two-phase commit do not outlive the context
+BEGIN;
+DECLARE h CURSOR WITH HOLD FOR SELECT 1;
+ERROR:  DECLARE CURSOR is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+ROLLBACK;
+BEGIN;
+PREPARE TRANSACTION 'cg';
+ERROR:  PREPARE TRANSACTION is not allowed within an identity context
+DETAIL:  A connection that carries identity tokens only reads and writes data.
+HINT:  Use a connection without tokens for schema changes and administration.
+ROLLBACK;
+-- Large objects are database objects
+SELECT lo_create(0);
+ERROR:  large objects cannot be created within an identity context
+SELECT lo_from_bytea(0, 'x');
+ERROR:  large objects cannot be created within an identity context
+-- DISCARD ALL is allowed: it clears the tokens
+DISCARD ALL;
+SELECT count(*) FROM pg_context_info();
+ count 
+-------
+     0
+(1 row)
+
+-- Without a context the same statements work
+\c :as_app
+CREATE TEMP TABLE cg_tmp (a int);
+DROP TABLE cg_tmp;
+-- A large object created without a context can be read with one
+SELECT lo_from_bytea(0, 'payload') AS cg_lo \gset
+\c :as_cg
+SELECT lo_get(:cg_lo);
+      lo_get      
+------------------
+ \x7061796c6f6164
+(1 row)
+
+\c :as_app
+SELECT lo_unlink(:cg_lo);
+ lo_unlink 
+-----------
+         1
+(1 row)
+
+\c :as_su
+DROP TABLE cg_t;
+DROP MATERIALIZED VIEW cg_mv;
+DROP FUNCTION cg_fn();
+DROP DATA ROLE dg_user;
+SELECT pg_drop_trusted_issuer('https://regress.example.com');
+ pg_drop_trusted_issuer 
+------------------------
+ 
+(1 row)
+

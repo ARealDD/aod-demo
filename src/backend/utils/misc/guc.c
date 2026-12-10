@@ -37,6 +37,8 @@
 #include "guc_internal.h"
 #include "libpq/pqformat.h"
 #include "libpq/protocol.h"
+#include "access/parallel.h"
+#include "commands/identity.h"
 #include "miscadmin.h"
 #include "parser/scansup.h"
 #include "port/pg_bitutils.h"
@@ -3409,6 +3411,26 @@ set_config_with_handle(const char *name, config_handle *handle,
 					   bool is_reload)
 {
 	struct config_generic *record;
+
+	/*
+	 * A connection that carries identity tokens has a fixed session state:
+	 * every session-level parameter change is refused.  Not affected are
+	 * function SET clauses (GUC_ACTION_SAVE), the transaction
+	 * characteristics, which only concern the current transaction, and
+	 * parallel workers restoring the leader's state.
+	 */
+	if (identity_context_active() &&
+		source == PGC_S_SESSION &&
+		(action == GUC_ACTION_SET || action == GUC_ACTION_LOCAL) &&
+		!IsParallelWorker() &&
+		strcmp(name, "transaction_isolation") != 0 &&
+		strcmp(name, "transaction_read_only") != 0 &&
+		strcmp(name, "transaction_deferrable") != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("parameter \"%s\" cannot be changed within an identity context", name),
+				 errhint("Set it in the connection options or with ALTER ROLE ... SET.")));
+
 	union config_var_val newval_union;
 	void	   *newextra = NULL;
 	bool		prohibitValueChange = false;

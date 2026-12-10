@@ -32,7 +32,9 @@
 #include "funcapi.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "nodes/parsenodes.h"
 #include "storage/fd.h"
+#include "tcop/utility.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/json.h"
@@ -1539,6 +1541,120 @@ identity_context_active(void)
 	if (IsParallelWorker())
 		return parallel_context_active;
 	return context_in_xact && current_identity.active;
+}
+
+/*
+ * identity_check_utility -- reject utility statements outside the whitelist
+ *
+ * Called from ProcessUtility for every utility statement, including the ones
+ * run by SPI inside functions and procedures.  A connection that carries
+ * tokens only reads and writes data; see the context-guard capability.
+ */
+void
+identity_check_utility(Node *parsetree)
+{
+	const char *tag;
+
+	if (!identity_context_active())
+		return;
+
+	switch (nodeTag(parsetree))
+	{
+		case T_VariableShowStmt:
+		case T_ConstraintsSetStmt:
+		case T_PrepareStmt:
+		case T_ExecuteStmt:
+		case T_DeallocateStmt:
+		case T_FetchStmt:
+		case T_ClosePortalStmt:
+		case T_DiscardStmt:
+		case T_CallStmt:
+		case T_DoStmt:
+		case T_LockStmt:
+			return;
+
+		case T_TransactionStmt:
+			{
+				TransactionStmt *stmt = (TransactionStmt *) parsetree;
+
+				switch (stmt->kind)
+				{
+					case TRANS_STMT_BEGIN:
+					case TRANS_STMT_START:
+					case TRANS_STMT_COMMIT:
+					case TRANS_STMT_ROLLBACK:
+					case TRANS_STMT_SAVEPOINT:
+					case TRANS_STMT_RELEASE:
+					case TRANS_STMT_ROLLBACK_TO:
+						return;
+					default:
+						break;
+				}
+				break;
+			}
+
+		case T_VariableSetStmt:
+			{
+				VariableSetStmt *stmt = (VariableSetStmt *) parsetree;
+
+				/* SET TRANSACTION ... only: parameters themselves are frozen */
+				if (stmt->kind == VAR_SET_MULTI && stmt->name != NULL &&
+					(strcmp(stmt->name, "TRANSACTION") == 0 ||
+					 strcmp(stmt->name, "TRANSACTION SNAPSHOT") == 0))
+					return;
+				break;
+			}
+
+		case T_ExplainStmt:
+			{
+				ExplainStmt *stmt = (ExplainStmt *) parsetree;
+
+				if (IsA(stmt->query, Query) &&
+					((Query *) stmt->query)->commandType == CMD_UTILITY)
+					identity_check_utility(((Query *) stmt->query)->utilityStmt);
+				return;
+			}
+
+		case T_DeclareCursorStmt:
+			/* a WITH HOLD cursor would outlive the context */
+			if (((DeclareCursorStmt *) parsetree)->options & CURSOR_OPT_HOLD)
+				break;
+			return;
+
+		case T_CopyStmt:
+			{
+				CopyStmt   *stmt = (CopyStmt *) parsetree;
+
+				/* only the client side of COPY */
+				if (stmt->filename == NULL && !stmt->is_program)
+					return;
+				break;
+			}
+
+		default:
+			break;
+	}
+
+	tag = GetCommandTagName(CreateCommandTag(parsetree));
+	ereport(ERROR,
+			(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+			 errmsg("%s is not allowed within an identity context", tag),
+			 errdetail("A connection that carries identity tokens only reads and writes data."),
+			 errhint("Use a connection without tokens for schema changes and administration.")));
+}
+
+/*
+ * identity_check_outbound_connection -- refuse a server-side connection
+ *
+ * Called before a backend opens a libpq connection (dblink, postgres_fdw).
+ */
+void
+identity_check_outbound_connection(void)
+{
+	if (identity_context_active())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("a database connection cannot be established within an identity context")));
 }
 
 /*

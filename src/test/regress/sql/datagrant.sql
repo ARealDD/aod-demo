@@ -37,6 +37,9 @@ SELECT current_user AS dg_su,
 \set as_boss :as_app '&identity_token=' :dg_tok_boss
 \set as_none :as_app '&identity_token=' :dg_tok_none
 \set as_multi :as_app '&identity_token=' :dg_tok_multi
+-- planner settings come with the connection: a context freezes parameters
+\set as_user_seqoff :as_user '&options=-c%20enable_seqscan%3Doff'
+\set as_user_nloff :as_user '&options=-c%20enable_nestloop%3Doff'
 
 CREATE TABLE dg_t (id int PRIMARY KEY, x int, y int, a text, b text, c text);
 INSERT INTO dg_t VALUES
@@ -173,9 +176,8 @@ COPY dg_t FROM stdin;
 -- Reading protected tables as a source writes masked values
 INSERT INTO dg_u SELECT b FROM dg_t WHERE id IN (1, 2);
 SELECT * FROM dg_u ORDER BY b NULLS FIRST;
+-- temporary objects are refused within a context (see context_guard)
 CREATE TEMP TABLE dg_copy AS SELECT * FROM dg_t;
-SELECT * FROM dg_copy ORDER BY id;
-DROP TABLE dg_copy;
 COPY dg_t TO stdout;
 COPY dg_t (id, c) TO stdout;
 \c :as_su
@@ -426,7 +428,7 @@ WITH s AS MATERIALIZED (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1';
 SELECT s.id FROM (SELECT * FROM dg_t LIMIT 100) s WHERE s.b = 'b1';
 SELECT s.v FROM (SELECT CASE WHEN k > 0 THEN v END AS v FROM dg_plain) s WHERE s.v = 'b1';
 -- the index on the raw column is used; the column condition stays a filter
-SET enable_seqscan = off;
+\c :as_user_seqoff
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b = 'b1';
 -- NOT over a strict, leakproof operator: the raw column's index is used (OPT-4)
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE NOT (b <> 'b1');
@@ -441,11 +443,10 @@ EXPLAIN (COSTS OFF) SELECT id FROM dg_v_invoker WHERE NOT (b <> 'b1');
 EXPLAIN (COSTS OFF) WITH s AS MATERIALIZED (SELECT * FROM dg_t) SELECT id FROM s WHERE b = 'b1';
 EXPLAIN (COSTS OFF) SELECT s.id FROM (SELECT * FROM dg_t LIMIT 100) s WHERE s.b = 'b1';
 EXPLAIN (COSTS OFF) SELECT s.v FROM (SELECT CASE WHEN k > 0 THEN v END AS v FROM dg_plain) s WHERE s.v = 'b1';
-RESET enable_seqscan;
 -- IN (subquery): the semijoin condition is on the raw column (OPT-4)
-SET enable_nestloop = off;
+\c :as_user_nloff
 EXPLAIN (COSTS OFF) SELECT id FROM dg_t WHERE b IN (SELECT b FROM dg_u);
-RESET enable_nestloop;
+\c :as_user
 -- only the operator sees the raw value: other arguments stay masked (OPT-3)
 SELECT id FROM dg_t WHERE b = dg_echo(c) ORDER BY id;
 -- UPDATE ... WHERE: same rows either way
