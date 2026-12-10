@@ -79,17 +79,25 @@ psql -d telecom_demo -v scenario_dir="$PWD" -f permissions.sql
 
 ```bash
 psql -d telecom_demo -f 40_verify.sql    # 行数、校验和、一致性
-psql -d telecom_demo -f 50_benchmark.sql # 9 条基准查询
+psql -d telecom_demo -f 50_benchmark.sql # 9 条基准查询（表属主，不带令牌）
 psql -d telecom_demo -f 60_scenarios.sql # NL2SQL 问题演练
 ```
 
-本机的生成耗时、数据库大小与基准查询结果见 [`BASELINE.md`](BASELINE.md)。
+同一 `seed`、同一 `cust` 下连续生成两次，`40_verify.sql` 的行数与校验和应完全一致。
+
+### 带令牌对照基准
+
+`50_benchmark.sql` 以表属主身份执行，按规格不受 Data Grant 约束，测的是裸表耗时。`bench_identity.sh` 把 6 个查询分别以“表属主不带令牌”和“角色令牌”两种身份执行，核对两侧结果一致，再用 pgbench 计时：
 
 ```bash
-psql -d telecom_demo -f 50_benchmark.sql
+PSQL=psql PGBENCH=pgbench ./bench_identity.sh telecom_demo 10   # 库名、每条重复次数
 ```
 
-同一 `seed`、同一 `cust` 下连续生成两次，`40_verify.sql` 的行数与校验和应完全一致。
+- 裸表一侧以 `BARE_USER`（默认 `$PGUSER`）连接，带令牌一侧以 `telecom_app` 连接，令牌从 `identity/tokens.psql` 读取，经环境变量 `PGENDUSERTOKEN` 传给 libpq；
+- 输出一张 Markdown 表：行数、结果是否一致、两侧平均延迟与标准差、比值，以及计划特征（是否并行、是否用索引、是否有 claim 过滤）；
+- 配对的说明、以及原基准中 B5–B8 没有纳入的原因见 `bench/README.md`。
+
+本机的生成耗时、数据库大小与两组基准结果见 [`BASELINE.md`](BASELINE.md)。
 
 ### L 档分区（可选）
 

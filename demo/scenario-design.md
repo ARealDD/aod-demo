@@ -423,6 +423,12 @@ phone 可读；id_number、credit_score 读出 NULL
 
 财务登记缴费时“金额不超过账单”这类跨表的业务约束，Data Grant 的谓词表达不了（谓词只能引用本表的列），需要用约束或触发器实现，演示中没有做。
 
+### 5.2 对 NL2SQL 生成 SQL 的建议
+
+- **数据范围交给 Grant，不在 SQL 里重复写。** 带令牌时，客户经理在 `usage_monthly` 上读不到 `owner_employee_id`。如果生成的 SQL 再写一遍 `WHERE owner_employee_id = 'e10231'`，条件读到的是 NULL，结果为 0 行，而且不报错。只写业务条件（时间、类别等），范围由 Grant 决定；
+- **按列过滤或分组前，先确认该列对当前角色可读。** 例如风控读不到 `segment`，按它分组会得到一个 NULL 组。可以在生成前按角色裁剪语义层（只暴露可读列），或者用 `is_column_authorized(列)` 检查；
+- **大表上的范围谓词会影响性能**，见第 6 节。
+
 ---
 
 ## 6. 性能验证
@@ -441,9 +447,28 @@ phone 可读；id_number、credit_score 读出 NULL
 | B8 | 宽表 `SELECT *` 与列裁剪 | 宽表代价 | 52 / 46 ms |
 | B9 | 各类套餐 ARPU 与用量 | 192 万行聚合 | 6 324 ms |
 
-**这些数字不含 Data Grant 的开销**：基准以表属主身份、不带令牌执行，按规格属主不受约束。带令牌执行时有两点不同：一是谓词与遮蔽的计算；二是引用 claim 的查询不能并行，B2、B3、B9 这类大表聚合会因此变慢。带令牌的对照基准尚未提供（第 9 节）。
+这些数字**不含 Data Grant 的开销**：基准以表属主身份、不带令牌执行，按规格属主不受约束。
 
----
+### 6.1 带令牌对照
+
+`bench_identity.sh` 把 6 个查询分别以“表属主不带令牌”和“角色令牌”执行，两侧结果相同，每条重复 10 次取平均（M 档，2026-12-10，完整表格见 `BASELINE.md` 第 3 节）：
+
+| 配对 | 角色 | 查询 | 行谓词 | 裸表 | 带令牌 | 倍数 |
+|---|---|---|---|---:|---:|---:|
+| P1 | 客户经理 | 本人名下月用量 | `owner_employee_id = claim_text('sub')` | 11 ms | 20 ms | 1.8 |
+| P2 | 区域经理 | 江海市账单按月汇总 | `claim_json('org_path') ? org_id` | 382 ms | 1 688 ms | 4.4 |
+| P3 | 区域经理 | 江海市用量与收入按月汇总 | 同上 | 399 ms | 1 718 ms | 4.3 |
+| P4 | 风控 | 客户—订购—账单关联 | 无 | 466 ms | 461 ms | 1.0 |
+| P5 | 风控 | 工单内容包含“断网” | 无 | 105 ms | 73 ms | 0.7 |
+| P6 | 分析师 | 各类套餐 ARPU 与用量 | 无 | 5 666 ms | 5 600 ms | 1.0 |
+
+结论：
+
+- **开销集中在引用 claim 的谓词上。** 没有行谓词的 P4–P6 两侧持平，计划相同、都能并行；单元格遮蔽本身的开销在这几条查询上测不出来；
+- **`claim_json('org_path') ? org_id` 让查询慢约 4.4 倍**：claim 函数不参与并行，查询整条串行；`?` 运算逐行求值，用不上 `org_id` 索引。裸表一侧并行加位图索引扫描；
+- **`claim_text('sub')` 的等值比较仍能走索引**（P1），只多约 8.5 ms。
+
+原基准中 B5–B8 没有对照：`profile`、`tags` 没有角色可读，旧系统表不受管，宽表没有 Grant。
 
 ## 7. 与内核能力的对应
 
@@ -470,7 +495,8 @@ phone 可读；id_number、credit_score 读出 NULL
 |---|---|
 | `demo/scenario-design.md` | 本文 |
 | `demo/scenario/README.md` | 前置条件、一键重建、常用操作、演示人物、令牌与公钥刷新、连接池用法 |
-| `demo/scenario/BASELINE.md` | 生成耗时、各表行数、基准耗时、可复现性 |
+| `demo/scenario/BASELINE.md` | 生成耗时、各表行数、裸表基准与带令牌对照、可复现性 |
+| `demo/scenario/bench/`、`bench_identity.sh` | 带令牌对照基准的成对查询与运行脚本 |
 | `demo/scenario/*.sql` | 见 3.6 节 |
 | `demo/scenario/run.sh`、`run.ps1` | 一键重建 |
 | `demo/scenario/identity/` | 身份清单 `identities.txt`、公钥 `jwks.json`、令牌 `tokens.psql` |
@@ -488,11 +514,19 @@ phone 可读；id_number、credit_score 读出 NULL
 4. 暂不纳入 S2 的 agent 记忆表，以及 S3 的每 agent 配额与统计表。
 5. 保留旧系统兼容 schema 作为固定对照。
 
+已完成：
+
+- 带令牌连接的对照基准（变更 `demo-identity-benchmark`，结果见第 6.1 节与 `BASELINE.md` 第 3 节）。
+
 后续（计划另起变更）：
 
-- 带令牌连接的基准，与第 6 节的裸表数字对照，重点看失去并行后的聚合耗时；
 - “应用代人访问”的演示：应用凭证固定在连接上，用户令牌按事务提交，配置 `app_claim` 校验两个令牌属于同一应用；
 - L 档按月分区的对比。
+
+已知限制（内核侧，另行讨论）：
+
+- 引用 claim 的谓词使整条查询不能并行；
+- `claim_json(…) ? 列` 这类集合判断用不上该列的 B-tree 索引。在内核改进之前，大表上的范围谓词宜写成等值比较（如 `org_id = claim_text('org_id')`），至少能用上索引。
 
 ---
 
@@ -802,4 +836,3 @@ phone 可读；id_number、credit_score 读出 NULL
 | `owner_code` | text |  | 客户经理代码 |
 | `org_code` | text |  | 网格编码 |
 | `created_text` | text |  |  |
-
