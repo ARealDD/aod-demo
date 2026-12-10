@@ -16,7 +16,7 @@
 \set dg_tokens :abs_srcdir '/data/datagrant_tokens.json'
 
 SELECT pg_create_trusted_issuer('https://regress.example.com', :'dg_jwks',
-       'regress', 'roles', 'sub', 2000000000, ARRAY['sub'], NULL);
+       'regress', 'roles', 'sub', 2000000000, ARRAY['sub'], NULL, 300, true, true);
 CREATE DATA ROLE dg_user;
 CREATE DATA ROLE dg_mgr;
 CREATE DATA ROLE dg_none;

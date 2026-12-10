@@ -237,10 +237,12 @@ write_jwks(const char *dir, const char *name, EVP_PKEY *key1, EVP_PKEY *key2)
 		exit(1);
 	}
 	fprintf(fp, "{\"keys\":[");
-	write_jwk(fp, "k1", key1);
+	if (key1 != NULL)
+		write_jwk(fp, "k1", key1);
 	if (key2 != NULL)
 	{
-		fprintf(fp, ",");
+		if (key1 != NULL)
+			fprintf(fp, ",");
 		write_jwk(fp, "k2", key2);
 	}
 	fprintf(fp, "]}\n");
@@ -272,6 +274,7 @@ gen_tokens(const char *dir)
 
 	write_jwks(dir, "jwks.json", key1, NULL);
 	write_jwks(dir, "jwks_k2.json", key1, key2);
+	write_jwks(dir, "jwks_k2_only.json", NULL, key2);
 
 	snprintf(path, sizeof(path), "%s/tokens.json", dir);
 	fp = fopen(path, "wb");
@@ -332,6 +335,22 @@ gen_tokens(const char *dir)
 	ADD("aud_missing", "k1", key1,
 		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
 		"\"sub\":\"wang\",\"roles\":[\"analyst\"]}", now, exp);
+	ADD("no_exp", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"]}",
+		now);
+	ADD("aud_array", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":[\"other\",\"aod\"],\"sub\":\"wang\",\"roles\":[\"analyst\"]}",
+		now, exp);
+	ADD("nbf_future", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"nbf\":%ld,\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"]}",
+		now, exp, now + 120);
+	ADD("nbf_near", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"nbf\":%ld,\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"]}",
+		now, exp, now + 10);
 	ADD("empty_roles", "k1", key1,
 		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
 		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[]}", now, exp);

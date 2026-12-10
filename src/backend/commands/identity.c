@@ -18,6 +18,12 @@
  */
 #include "postgres.h"
 
+#include <sys/stat.h>
+#include <time.h>
+#ifndef WIN32
+#include <unistd.h>
+#endif
+
 #include "access/htup_details.h"
 #include "access/parallel.h"
 #include "access/table.h"
@@ -92,6 +98,12 @@ static void fill_issuer_values(Oid oid, Datum *values, bool *nulls,
 			(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION), \
 			 errmsg(__VA_ARGS__)))
 
+/* a key set larger than this is refused before it is parsed */
+#define JWKS_MAX_SIZE (1024 * 1024)
+
+/* repeated looks at the same key file are spaced by this many seconds */
+#define JWKS_RETRY_SECONDS 1
+
 typedef struct TrustedIssuer
 {
 	char	   *iss;
@@ -101,6 +113,9 @@ typedef struct TrustedIssuer
 	char	   *user_claim;
 	char	   *app_claim;
 	int32		max_lifetime;
+	int32		jwks_ttl;
+	bool		enforce_exp;
+	bool		enforce_aud;
 	List	   *claims;
 } TrustedIssuer;
 
@@ -137,14 +152,31 @@ static bool context_in_xact = false;
 static IdentityContext current_identity;
 
 #ifdef USE_OPENSSL
-typedef struct IdentityKey
+typedef struct CachedKey
 {
-	char	   *iss;
 	char	   *kid;
 	EVP_PKEY  *pkey;
-} IdentityKey;
+} CachedKey;
+
+/*
+ * The key set of one issuer, as read from its file.  file_mtime is the
+ * mtime of the last successfully read file; the set is used until
+ * jwks_ttl seconds after it.  attempt_at is when the file was last read,
+ * successfully or not, and error explains the last failure.
+ */
+typedef struct IssuerKeys
+{
+	char	   *iss;
+	List	   *keys;			/* CachedKey * */
+	pg_time_t	file_mtime;
+	pg_time_t	attempt_at;
+	char	   *error;
+} IssuerKeys;
 
 static List *identity_key_cache = NIL;
+
+static void clear_cached_keys(IssuerKeys *entry);
+static void forget_issuer_keys(const char *iss);
 #endif
 
 static MemoryContext identity_memory = NULL;
@@ -307,6 +339,9 @@ load_trusted_issuer(const char *iss, TrustedIssuer *out)
 	out->role_claim = pstrdup(NameStr(form->role_claim));
 	out->user_claim = pstrdup(NameStr(form->user_claim));
 	out->max_lifetime = form->maxtokenlifetime;
+	out->jwks_ttl = form->jwks_ttl;
+	out->enforce_exp = form->enforce_exp;
+	out->enforce_aud = form->enforce_aud;
 
 	datum = SysCacheGetAttr(TRUSTEDISSUERISS, tup,
 							Anum_pg_trusted_issuer_iss, &isnull);
@@ -363,26 +398,52 @@ missing:
 /*
  * read_key_source -- read the public key document named by an address
  *
- * local paths and file:// URLs are supported; http(s) needs an HTTP client
- * that this build does not carry yet.
+ * Local paths and file:// URLs are supported; http(s) is left to an external
+ * refresher for now.  Returns NULL and sets *error on failure.
  */
 static char *
-read_key_source(const char *uri)
+read_key_source(const char *uri, pg_time_t *mtime, char **error)
 {
 	const char *path = uri;
+	struct stat st;
 	FILE	   *fp;
 	StringInfoData buf;
 
 	if (strncmp(uri, "file://", 7) == 0)
 		path = uri + 7;
-	else if (strncmp(uri, "http://", 7) == 0 ||
-			 strncmp(uri, "https://", 8) == 0)
-		IDENTITY_REJECT("cannot fetch public keys from \"%s\": http(s) is not supported in this build",
-						uri);
+
+	if (stat(path, &st) != 0)
+	{
+		*error = psprintf("could not read public key file \"%s\": %m", path);
+		return NULL;
+	}
+	if (st.st_size > JWKS_MAX_SIZE)
+	{
+		*error = psprintf("public key file \"%s\" is larger than %d bytes",
+						  path, JWKS_MAX_SIZE);
+		return NULL;
+	}
+	if ((st.st_mode & S_IWOTH) != 0)
+	{
+		*error = psprintf("public key file \"%s\" is writable by everyone", path);
+		return NULL;
+	}
+#ifndef WIN32
+	if (st.st_uid != geteuid() && st.st_uid != 0)
+	{
+		*error = psprintf("public key file \"%s\" is not owned by the server's account",
+						  path);
+		return NULL;
+	}
+#endif
+	*mtime = (pg_time_t) st.st_mtime;
 
 	fp = AllocateFile(path, "rb");
 	if (fp == NULL)
-		IDENTITY_REJECT("could not open public key file \"%s\": %m", path);
+	{
+		*error = psprintf("could not open public key file \"%s\": %m", path);
+		return NULL;
+	}
 
 	initStringInfo(&buf);
 	for (;;)
@@ -393,13 +454,21 @@ read_key_source(const char *uri)
 		nread = fread(chunk, 1, sizeof(chunk), fp);
 		if (nread > 0)
 			appendBinaryStringInfo(&buf, chunk, nread);
+		if (buf.len > JWKS_MAX_SIZE)
+		{
+			FreeFile(fp);
+			*error = psprintf("public key file \"%s\" is larger than %d bytes",
+							  path, JWKS_MAX_SIZE);
+			return NULL;
+		}
 		if (nread < sizeof(chunk))
 		{
 			if (ferror(fp))
 			{
 				FreeFile(fp);
-				IDENTITY_REJECT("could not read public key file \"%s\": %m",
-								path);
+				*error = psprintf("could not read public key file \"%s\": %m",
+								  path);
+				return NULL;
 			}
 			break;
 		}
@@ -523,7 +592,7 @@ jwk_to_pkey(Jsonb *jwk)
 }
 
 /*
- * forget_issuer_keys -- drop every cached key of one issuer
+ * forget_issuer_keys -- drop the cached key set of one issuer
  */
 static void
 forget_issuer_keys(const char *iss)
@@ -533,101 +602,239 @@ forget_issuer_keys(const char *iss)
 
 	foreach(lc, identity_key_cache)
 	{
-		IdentityKey *k = lfirst(lc);
+		IssuerKeys *entry = lfirst(lc);
 
-		if (strcmp(k->iss, iss) == 0)
+		if (strcmp(entry->iss, iss) == 0)
 		{
-			EVP_PKEY_free(k->pkey);
-			pfree(k->iss);
-			pfree(k->kid);
-			pfree(k);
+			clear_cached_keys(entry);
+			pfree(entry->iss);
+			if (entry->error != NULL)
+				pfree(entry->error);
+			pfree(entry);
 		}
 		else
-			keep = lappend(keep, k);
+			keep = lappend(keep, entry);
 	}
 	identity_key_cache = keep;
 }
 
+static IssuerKeys *
+find_issuer_keys(const char *iss)
+{
+	ListCell   *lc;
+
+	foreach(lc, identity_key_cache)
+	{
+		IssuerKeys *entry = lfirst(lc);
+
+		if (strcmp(entry->iss, iss) == 0)
+			return entry;
+	}
+	return NULL;
+}
+
 static void
-add_cached_key(const char *iss, const char *kid, EVP_PKEY *pkey)
+clear_cached_keys(IssuerKeys *entry)
+{
+	ListCell   *lc;
+
+	foreach(lc, entry->keys)
+	{
+		CachedKey  *key = lfirst(lc);
+
+		EVP_PKEY_free(key->pkey);
+		pfree(key->kid);
+		pfree(key);
+	}
+	entry->keys = NIL;
+}
+
+static void
+set_cache_error(IssuerKeys *entry, const char *message)
+{
+	if (entry->error != NULL)
+		pfree(entry->error);
+	entry->error = MemoryContextStrdup(TopMemoryContext, message);
+}
+
+static IssuerKeys *
+new_issuer_keys(const char *iss)
 {
 	MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-	IdentityKey *k = palloc(sizeof(IdentityKey));
+	IssuerKeys *entry = palloc0(sizeof(IssuerKeys));
 
-	k->iss = pstrdup(iss);
-	k->kid = pstrdup(kid);
-	k->pkey = pkey;
-	identity_key_cache = lappend(identity_key_cache, k);
+	entry->iss = pstrdup(iss);
+	identity_key_cache = lappend(identity_key_cache, entry);
+	MemoryContextSwitchTo(oldcxt);
+	return entry;
+}
+
+static void
+add_cached_key(IssuerKeys *entry, const char *kid, EVP_PKEY *pkey)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	CachedKey  *key = palloc(sizeof(CachedKey));
+
+	key->kid = pstrdup(kid);
+	key->pkey = pkey;
+	entry->keys = lappend(entry->keys, key);
 	MemoryContextSwitchTo(oldcxt);
 }
 
-/*
- * get_issuer_key -- return the key whose kid is named by the token
- *
- * A miss fetches the whole key set again.  A failed fetch discards the old
- * cache, so that keys fetched before the failure cannot accept new tokens.
- */
-static EVP_PKEY *
-get_issuer_key(const TrustedIssuer *issuer, const char *kid)
+static CachedKey *
+lookup_cached_key(IssuerKeys *entry, const char *kid)
 {
 	ListCell   *lc;
+
+	foreach(lc, entry->keys)
+	{
+		CachedKey  *key = lfirst(lc);
+
+		if (strcmp(key->kid, kid) == 0)
+			return key;
+	}
+	return NULL;
+}
+
+/*
+ * refresh_issuer_keys -- read the key file of an issuer into its cache
+ *
+ * Returns false and leaves the reason in entry->error on failure; the caller
+ * then refuses the token, so a failed read never falls back to older keys.
+ */
+static bool
+refresh_issuer_keys(IssuerKeys *entry, const TrustedIssuer *issuer)
+{
 	char	   *json;
-	Jsonb	   *jwks;
+	char	   *error = NULL;
+	pg_time_t	mtime = 0;
+	Jsonb	   *jwks = NULL;
 	JsonbValue *keys;
 	JsonbIterator *it;
 	JsonbValue	val;
 	JsonbIteratorToken tok;
+	int			nkeys = 0;
 
-	foreach(lc, identity_key_cache)
+	json = read_key_source(issuer->jwks_uri, &mtime, &error);
+	if (json == NULL)
+		goto failed;
+
+	PG_TRY();
 	{
-		IdentityKey *k = lfirst(lc);
+		jwks = jsonb_parse(json);
+	}
+	PG_CATCH();
+	{
+		FlushErrorState();
+		jwks = NULL;
+	}
+	PG_END_TRY();
 
-		if (strcmp(k->iss, issuer->iss) == 0 &&
-			strcmp(k->kid, kid) == 0)
-			return k->pkey;
+	if (jwks == NULL)
+	{
+		error = pstrdup("public key set is not valid JSON");
+		goto failed;
 	}
 
-	forget_issuer_keys(issuer->iss);
-
-	json = read_key_source(issuer->jwks_uri);
-	jwks = jsonb_parse(json);
 	keys = jsonb_lookup(jwks, "keys");
 	if (keys == NULL || keys->type != jbvBinary ||
 		!JsonContainerIsArray(keys->val.binary.data))
-		IDENTITY_REJECT("public key set for issuer \"%s\" is malformed",
-						issuer->iss);
+	{
+		error = pstrdup("public key set has no keys array");
+		goto failed;
+	}
 
 	it = JsonbIteratorInit(keys->val.binary.data);
 	while ((tok = JsonbIteratorNext(&it, &val, true)) != WJB_DONE)
 	{
 		Jsonb	   *jwk;
-		char	   *entry_kid = NULL;
+		char	   *kid = NULL;
 		EVP_PKEY  *pkey;
 
 		if (tok != WJB_ELEM || val.type != jbvBinary)
 			continue;
 		jwk = jsonb_from_binary(&val);
-		if (!jsonb_get_string(jwk, "kid", &entry_kid))
-		{
+		if (!jsonb_get_string(jwk, "kid", &kid))
 			continue;
-		}
 		pkey = jwk_to_pkey(jwk);
 		if (pkey == NULL)
 			continue;
-		add_cached_key(issuer->iss, entry_kid, pkey);
+		add_cached_key(entry, kid, pkey);
+		nkeys++;
 	}
 
-	foreach(lc, identity_key_cache)
+	entry->file_mtime = mtime;
+	if (entry->error != NULL)
 	{
-		IdentityKey *k = lfirst(lc);
+		pfree(entry->error);
+		entry->error = NULL;
+	}
+	elog(LOG, "loaded %d public key(s) of issuer \"%s\" from \"%s\"",
+		 nkeys, issuer->iss, issuer->jwks_uri);
+	return true;
 
-		if (strcmp(k->iss, issuer->iss) == 0 &&
-			strcmp(k->kid, kid) == 0)
-			return k->pkey;
+failed:
+	clear_cached_keys(entry);
+	set_cache_error(entry, error);
+	elog(LOG, "could not load public keys of issuer \"%s\" from \"%s\": %s",
+		 issuer->iss, issuer->jwks_uri, error);
+	return false;
+}
+
+/*
+ * get_issuer_key -- return the key whose kid is named by the token
+ *
+ * A fresh key set answers without touching the file.  After jwks_ttl seconds
+ * it is stale and read again, even when the kid is present: a rotated or
+ * withdrawn key must not outlive the interval.  A kid miss reads immediately.
+ * Repeated reads are spaced by JWKS_RETRY_SECONDS, which also keeps a failing
+ * file from being reopened in a loop.  A failed read never falls back to the
+ * keys read before it.
+ */
+static EVP_PKEY *
+get_issuer_key(const TrustedIssuer *issuer, const char *kid)
+{
+	IssuerKeys *entry;
+	CachedKey  *key;
+	pg_time_t	now = time(NULL);
+
+	entry = find_issuer_keys(issuer->iss);
+
+	if (entry != NULL && entry->error == NULL &&
+		now <= entry->file_mtime + issuer->jwks_ttl)
+	{
+		key = lookup_cached_key(entry, kid);
+		if (key != NULL)
+			return key->pkey;
 	}
 
-	IDENTITY_REJECT("public key \"%s\" of issuer \"%s\" was not found in \"%s\"",
-					kid, issuer->iss, issuer->jwks_uri);
+	if (entry != NULL && now - entry->attempt_at < JWKS_RETRY_SECONDS)
+	{
+		if (entry->error != NULL)
+			IDENTITY_REJECT("public keys of issuer \"%s\" are unavailable: %s",
+							issuer->iss, entry->error);
+		IDENTITY_REJECT("public key \"%s\" of issuer \"%s\" was not found in \"%s\"",
+						kid, issuer->iss, issuer->jwks_uri);
+	}
+
+	if (entry == NULL)
+		entry = new_issuer_keys(issuer->iss);
+	else
+		clear_cached_keys(entry);
+
+	entry->attempt_at = now;
+
+	if (refresh_issuer_keys(entry, issuer))
+	{
+		key = lookup_cached_key(entry, kid);
+		if (key != NULL)
+			return key->pkey;
+		IDENTITY_REJECT("public key \"%s\" of issuer \"%s\" was not found in \"%s\"",
+						kid, issuer->iss, issuer->jwks_uri);
+	}
+
+	IDENTITY_REJECT("public keys of issuer \"%s\" are unavailable: %s",
+					issuer->iss, entry->error ? entry->error : "unknown error");
 	return NULL;
 }
 
@@ -768,6 +975,7 @@ parse_and_validate_token(const char *token, bool is_access,
 	TrustedIssuer issuer;
 	int64		exp;
 	int64		iat;
+	int64		nbf;
 	ListCell   *lc;
 
 	memset(out, 0, sizeof(*out));
@@ -809,19 +1017,47 @@ parse_and_validate_token(const char *token, bool is_access,
 	verify_token_signature(&issuer, alg, kid, signed_input,
 						   (int) strlen(signed_input), sig, siglen);
 
+	/*
+	 * exp is required unless the issuer is in transition.  A token without
+	 * exp never expires: its context is still bounded by the transaction.
+	 */
 	if (!jsonb_get_int64(payload, "exp", &exp))
-		IDENTITY_REJECT("token has no exp");
+	{
+		if (issuer.enforce_exp)
+			IDENTITY_REJECT("token has no exp");
+		ereport(WARNING,
+				(errmsg("token from issuer \"%s\" has no exp; accepted because enforce_exp is off",
+						iss)));
+		exp = 0;
+	}
+	if (jsonb_get_int64(payload, "nbf", &nbf) &&
+		(int64) timestamptz_to_time_t(GetCurrentTimestamp()) < nbf - 60)
+		IDENTITY_REJECT("token is not valid yet");
 	if (!jsonb_get_int64(payload, "iat", &iat))
 		IDENTITY_REJECT("token has no iat");
-	if (exp <= (int64) timestamptz_to_time_t(GetCurrentTimestamp()))
-		IDENTITY_REJECT("token has expired");
-	if (exp - iat > issuer.max_lifetime)
-		IDENTITY_REJECT("token lifetime exceeds the limit of issuer \"%s\"",
-						iss);
+	if (exp != 0)
+	{
+		if (exp <= (int64) timestamptz_to_time_t(GetCurrentTimestamp()))
+			IDENTITY_REJECT("token has expired");
+		if (exp - iat > issuer.max_lifetime)
+			IDENTITY_REJECT("token lifetime exceeds the limit of issuer \"%s\"",
+							iss);
+	}
 
-	if (is_access && !token_aud_matches(payload, issuer.aud))
-		IDENTITY_REJECT("access token audience does not match issuer \"%s\"",
-						iss);
+	if (is_access)
+	{
+		if (jsonb_lookup(payload, "aud") == NULL)
+		{
+			if (issuer.enforce_aud)
+				IDENTITY_REJECT("access token has no aud");
+			ereport(WARNING,
+					(errmsg("access token from issuer \"%s\" has no aud; accepted because enforce_aud is off",
+							iss)));
+		}
+		else if (!token_aud_matches(payload, issuer.aud))
+			IDENTITY_REJECT("access token audience does not match issuer \"%s\"",
+							iss);
+	}
 
 	if (!jsonb_get_string(payload, issuer.user_claim, &out->user))
 		IDENTITY_REJECT("token has no \"%s\" claim", issuer.user_claim);
@@ -844,7 +1080,8 @@ parse_and_validate_token(const char *token, bool is_access,
 	(void) jsonb_get_string(payload, "client_id", &out->client_id);
 
 	out->iss = iss;
-	out->expiry = time_t_to_timestamptz((pg_time_t) exp);
+	out->expiry = exp == 0 ? (TimestampTz) INT64CONST(0x7FFFFFFFFFFFFFFF)
+		: time_t_to_timestamptz((pg_time_t) exp);
 	out->payload = payload;
 }
 
@@ -1335,11 +1572,31 @@ fill_issuer_values(Oid oid, Datum *values, bool *nulls,
 	values[Anum_pg_trusted_issuer_maxtokenlifetime - 1] =
 		Int32GetDatum(PG_GETARG_INT32(5));
 	values[Anum_pg_trusted_issuer_claims - 1] = PG_GETARG_DATUM(6);
+	values[Anum_pg_trusted_issuer_jwks_ttl - 1] = Int32GetDatum(PG_GETARG_INT32(8));
+	values[Anum_pg_trusted_issuer_enforce_exp - 1] = BoolGetDatum(PG_GETARG_BOOL(9));
+	values[Anum_pg_trusted_issuer_enforce_aud - 1] = BoolGetDatum(PG_GETARG_BOOL(10));
 
 	if (PG_ARGISNULL(7))
 		nulls[Anum_pg_trusted_issuer_app_claim - 1] = true;
 	else
 		values[Anum_pg_trusted_issuer_app_claim - 1] = PG_GETARG_DATUM(7);
+}
+
+/*
+ * check_jwks_uri -- the key set must come from a local file
+ *
+ * Fetching over http(s) is left to an external refresher for now; the
+ * address form is the only thing this check rules out.
+ */
+static void
+check_jwks_uri(const char *uri)
+{
+	if (strncmp(uri, "http://", 7) == 0 ||
+		strncmp(uri, "https://", 8) == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("public keys must be read from a local file, not \"%s\"", uri),
+				 errhint("Have an external refresher write the key set to a local file.")));
 }
 
 /*
@@ -1365,9 +1622,17 @@ pg_create_trusted_issuer(PG_FUNCTION_ARGS)
 	ensure_arg_not_null(fcinfo, 4, "user_claim");
 	ensure_arg_not_null(fcinfo, 5, "max_token_lifetime");
 	ensure_arg_not_null(fcinfo, 6, "claim list");
+	ensure_arg_not_null(fcinfo, 8, "jwks_ttl");
+	ensure_arg_not_null(fcinfo, 9, "enforce_exp");
+	ensure_arg_not_null(fcinfo, 10, "enforce_aud");
 
+	check_jwks_uri(text_to_cstring(PG_GETARG_TEXT_PP(1)));
 	check_issuer_fields(PG_GETARG_INT32(5), PG_GETARG_NAME(4),
 						PG_GETARG_ARRAYTYPE_P(6));
+	if (PG_GETARG_INT32(8) < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("jwks_ttl must not be negative")));
 
 	iss = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	if (OidIsValid(trusted_issuer_oid(iss)))
@@ -1412,9 +1677,17 @@ pg_alter_trusted_issuer(PG_FUNCTION_ARGS)
 	ensure_arg_not_null(fcinfo, 4, "user_claim");
 	ensure_arg_not_null(fcinfo, 5, "max_token_lifetime");
 	ensure_arg_not_null(fcinfo, 6, "claim list");
+	ensure_arg_not_null(fcinfo, 8, "jwks_ttl");
+	ensure_arg_not_null(fcinfo, 9, "enforce_exp");
+	ensure_arg_not_null(fcinfo, 10, "enforce_aud");
 
+	check_jwks_uri(text_to_cstring(PG_GETARG_TEXT_PP(1)));
 	check_issuer_fields(PG_GETARG_INT32(5), PG_GETARG_NAME(4),
 						PG_GETARG_ARRAYTYPE_P(6));
+	if (PG_GETARG_INT32(8) < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("jwks_ttl must not be negative")));
 
 	iss = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	oldtup = SearchSysCache1(TRUSTEDISSUERISS, CStringGetTextDatum(iss));
@@ -1433,6 +1706,8 @@ pg_alter_trusted_issuer(PG_FUNCTION_ARGS)
 	heap_freetuple(newtup);
 	ReleaseSysCache(oldtup);
 	table_close(rel, RowExclusiveLock);
+
+	forget_issuer_keys(iss);
 
 	PG_RETURN_VOID();
 }

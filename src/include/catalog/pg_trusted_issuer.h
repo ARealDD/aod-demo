@@ -34,6 +34,9 @@ CATALOG(pg_trusted_issuer,9305,TrustedIssuerRelationId)
 	NameData	role_claim BKI_FORCE_NOT_NULL;	/* claim holding the data role names */
 	NameData	user_claim BKI_FORCE_NOT_NULL;	/* claim holding the end user identity */
 	int32		maxtokenlifetime BKI_FORCE_NOT_NULL;	/* seconds */
+	int32		jwks_ttl BKI_FORCE_NOT_NULL BKI_DEFAULT(300);	/* seconds a key set is used */
+	bool		enforce_exp BKI_FORCE_NOT_NULL BKI_DEFAULT(t);	/* a token must carry exp */
+	bool		enforce_aud BKI_FORCE_NOT_NULL BKI_DEFAULT(t);	/* an access token must carry aud */
 
 #ifdef CATALOG_VARLEN
 	text		iss BKI_FORCE_NOT_NULL; /* issuer identifier, unique */

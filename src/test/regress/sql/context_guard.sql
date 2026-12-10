@@ -11,7 +11,7 @@
 \set cg_tokens :abs_srcdir '/data/datagrant_tokens.json'
 
 SELECT pg_create_trusted_issuer('https://regress.example.com', :'cg_jwks',
-       'regress', 'roles', 'sub', 2000000000, ARRAY['sub'], NULL);
+       'regress', 'roles', 'sub', 2000000000, ARRAY['sub'], NULL, 300, true, true);
 CREATE DATA ROLE dg_user;
 CREATE TABLE cg_t (id int, note text);
 INSERT INTO cg_t VALUES (1, 'n1'), (2, 'n2');

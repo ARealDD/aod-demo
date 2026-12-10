@@ -150,6 +150,16 @@ identity_test issue identity/identities.txt identity
 
 `identity_test` 位于构建目录的 `src/test/modules/test_identity/`。签发方的 `max_token_lifetime` 登记为 2000000000 秒，演示令牌在约 63 年内有效。
 
+### 公钥刷新（外部刷新器）
+
+内核只读本地公钥文件，不联网取键（临时方案，后续可能支持 `http(s)`）。生产环境需要一个刷新器：
+
+1. 从 IdP 取回 JWKS，先写到同目录的临时文件，再 `rename` 覆盖目标文件，保证内核读到的永远是完整文件；
+2. 建议每 60 秒刷新一次，签发方登记的 `jwks_ttl` 默认 300 秒，轮换在两者之内生效；
+3. 文件属主为运行数据库服务的操作系统账号（或 root），权限 `0644`，不得全局可写，大小不超过 1 MB。
+
+演示场景不启动刷新器，公钥文件是提交在仓库里的固定文件。
+
 旧系统表 `legacy.customer_legacy` 仍用 PG 的 GRANT 与 RLS 授权（`owner_code = current_user`），作为兼容层的对照，不受 Data Grant 约束。
 
 ## 已知取舍

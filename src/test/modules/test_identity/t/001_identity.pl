@@ -72,7 +72,7 @@ $node->safe_psql(
 	CREATE ROLE app LOGIN;
 	SELECT pg_create_trusted_issuer('https://idp.example.com',
 		'file://$jwks_sql', 'aod', 'roles', 'sub', 3600,
-		ARRAY['sub', 'region'], NULL);
+		ARRAY['sub', 'region'], NULL, 300, true, true);
 });
 
 # Turn a script into the helper's input.  A line "SET a u" names token files
@@ -301,7 +301,7 @@ my %reject = (
 	no_iat => qr/token has no iat/,
 	long_life => qr/token lifetime exceeds the limit/,
 	aud_mismatch => qr/access token audience does not match/,
-	aud_missing => qr/access token audience does not match/,
+	aud_missing => qr/access token has no aud/,
 	empty_roles => $bad_roles,
 	no_roles => $bad_roles,
 	roles_not_array => $bad_roles,
@@ -516,12 +516,14 @@ like($out, qr/RES COMMAND 0\nRES TUPLES 1\nROW $id_access\n$/,
 	like($s->{out}, qr/ROW loaded\nSET 1\nRES TUPLES 1\nROW wang\n$/,
 		'cache hit: token accepted without fetching the key set');
 
-	# A kid that is not cached needs a fetch, which fails.
+	# A kid that is not cached needs a fetch, which fails.  The last read was
+	# a moment ago, so wait out the retry interval first.
 	$out = finish_session($s, qq{
+		SQL SELECT pg_sleep(2)
 		SET access_k2 -
 		SQL SELECT 1
 	});
-	like($out, qr/SET 0\nERR .*could not open public key file.*\nDEAD\n$/,
+	like($out, qr/SET 0\nERR .*could not read public key file.*\nDEAD\n$/,
 		'fetch failure: the token is rejected');
 	rename("$jwks.away", $jwks) or die "rename failed: $!";
 }
@@ -533,7 +535,7 @@ $out = session(qq{
 	SET access -
 	SQL SELECT 1
 });
-like($out, qr/SET 0\nERR .*could not open public key file.*\nDEAD\n$/,
+like($out, qr/SET 0\nERR .*could not read public key file.*\nDEAD\n$/,
 	'while the key source is unavailable, a k1 token is rejected too');
 rename("$jwks.away", $jwks) or die "rename failed: $!";
 
@@ -555,10 +557,11 @@ like($out,
 	}, qr/ROW loaded\n/);
 	copy("$tokdir/jwks_k2.json", $jwks) or die "copy failed: $!";
 	$out = finish_session($s, qq{
+		SQL SELECT pg_sleep(2)
 		SET access_k2 -
 		SQL SELECT subject FROM pg_context_info()
 	});
-	like($out, qr/ROW loaded\nSET 1\nRES TUPLES 1\nROW wang\n$/,
+	like($out, qr/ROW loaded\nRES TUPLES 1\nROW \nSET 1\nRES TUPLES 1\nROW wang\n$/,
 		'cache miss: the key set is fetched again and the token accepted');
 	copy("$tokdir/jwks.json", $jwks) or die "copy failed: $!";
 }
@@ -587,7 +590,7 @@ like($out,
 		'postgres', qq{
 		SELECT pg_create_trusted_issuer('https://idp.example.com',
 			'file://$jwks_sql', 'aod', 'roles', 'sub', 3600,
-			ARRAY['sub', 'region'], NULL);
+			ARRAY['sub', 'region'], NULL, 300, true, true);
 	});
 }
 
@@ -719,6 +722,102 @@ like($out, qr/RES TUPLES 1\nROW 2\n$/,
 }
 
 ###########################################################################
+# Requirement: a key set has a lifetime, and the transition switches relax
+# only a missing exp or aud.
+###########################################################################
+
+sub alter_issuer
+{
+	my ($ttl, $exp, $aud) = @_;
+	$node->safe_psql(
+		'postgres', qq{
+		SELECT pg_alter_trusted_issuer('https://idp.example.com',
+			'file://$jwks_sql', 'aod', 'roles', 'sub', 3600,
+			ARRAY['sub', 'region'], NULL, $ttl, $exp, $aud)});
+}
+
+$out = session(qq{SET nbf_future -
+SQL SELECT 1
+});
+like($out, qr/ERR .*token is not valid yet/,
+	'nbf in the future: rejected');
+
+$out = session(qq{SET nbf_near -
+SQL SELECT 1
+});
+like($out, qr/ROW 1
+$/, 'nbf within the sixty second tolerance: accepted');
+
+$out = session(qq{SET aud_array -
+SQL SELECT 1
+});
+like($out, qr/ROW 1
+$/, 'an aud array with the expected audience: accepted');
+
+alter_issuer(300, 'false', 'true');
+$out = session(qq{SET no_exp -
+SQL SELECT 1
+});
+like($out, qr/ROW 1
+$/,
+	'enforce_exp off: a token without exp is accepted');
+
+alter_issuer(300, 'true', 'true');
+$out = session(qq{SET no_exp -
+SQL SELECT 1
+});
+like($out, qr/ERR .*token has no exp/,
+	'enforce_exp on: a token without exp is rejected');
+
+alter_issuer(300, 'true', 'false');
+$out = session(qq{SET aud_missing -
+SQL SELECT 1
+});
+like($out, qr/ROW 1
+$/,
+	'enforce_aud off: an access token without aud is accepted');
+alter_issuer(300, 'true', 'true');
+
+# A zero lifetime makes every use read the file, so a withdrawn key stops
+# working without waiting for a kid miss.
+alter_issuer(0, 'true', 'true');
+copy("$tokdir/jwks_k2_only.json", $jwks) or die "copy failed: $!";
+$out = session(qq{SET access -
+SQL SELECT 1
+});
+like($out, qr/ERR .*public key "k1" of issuer .* was not found/,
+	'a withdrawn key is refused once the set is stale');
+$out = session(qq{SET access_k2 -
+SQL SELECT 1
+});
+like($out, qr/ROW 1
+$/, 'the key of the replaced file is accepted');
+copy("$tokdir/jwks.json", $jwks) or die "copy failed: $!";
+alter_issuer(300, 'true', 'true');
+
+# An oversized file is refused before it is parsed.
+open my $big, '>', $jwks or die "could not write $jwks: $!";
+print $big 'x' x (1024 * 1024 + 1);
+close $big;
+$out = session(qq{SET access -
+SQL SELECT 1
+});
+like($out, qr/ERR .*larger than 1048576/,
+	'an oversized key file is refused');
+copy("$tokdir/jwks.json", $jwks) or die "copy failed: $!";
+
+unless ($windows_os)
+{
+	chmod 0666, $jwks or die "chmod failed: $!";
+	$out = session(qq{SET access -
+SQL SELECT 1
+});
+	like($out, qr/ERR .*writable by everyone/,
+		'a key file writable by everyone is refused');
+	chmod 0644, $jwks or die "chmod failed: $!";
+}
+
+###########################################################################
 # Requirement: a context cannot open another database connection
 ###########################################################################
 
@@ -759,9 +858,8 @@ $node->safe_psql('postgres', sprintf(q{
 	SELECT dblink_connect('$connstr');
 	SELECT dblink_disconnect();
 });
-	$dbl =~ s///g;
-	is($dbl, "OK
-OK", 'dblink connects without a context');
+	$dbl =~ s/\r//g;
+	is($dbl, "OK\nOK", 'dblink connects without a context');
 }
 
 $node->stop;

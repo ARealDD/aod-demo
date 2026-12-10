@@ -43,7 +43,8 @@ SELECT count(pg_drop_trusted_issuer(iss)) AS dropped
 \gset
 SELECT pg_create_trusted_issuer('https://idp.telecom.example', :'demo_jwks',
        'telecom', 'roles', 'sub', 2000000000,
-       ARRAY['sub', 'name', 'org_id', 'org_path'], NULL) AS created
+       ARRAY['sub', 'name', 'org_id', 'org_path'], NULL, 300, true, true)
+       AS created
 \gset
 
 -- 数据角色：不存在才创建（数据角色属于本库）

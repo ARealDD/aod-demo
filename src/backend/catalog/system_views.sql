@@ -48,6 +48,9 @@ CREATE VIEW pg_trusted_issuers AS
         claims AS included_claims,
         app_claim,
         maxtokenlifetime AS max_token_lifetime,
+        jwks_ttl,
+        enforce_exp,
+        enforce_aud,
         oid
     FROM pg_trusted_issuer;
 
