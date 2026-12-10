@@ -256,12 +256,13 @@ SELECT lo_create(0);
 ERROR:  large objects cannot be created within an identity context
 SELECT lo_from_bytea(0, 'x');
 ERROR:  large objects cannot be created within an identity context
--- DISCARD ALL is allowed: it clears the tokens
+-- DISCARD ALL is allowed: it drops the end user tokens; this connection's
+-- token is the application credential, which stays
 DISCARD ALL;
 SELECT count(*) FROM pg_context_info();
  count 
 -------
-     0
+     1
 (1 row)
 
 -- Without a context the same statements work

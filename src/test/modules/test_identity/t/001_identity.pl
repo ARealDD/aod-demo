@@ -92,6 +92,18 @@ sub script_input
 			$u = "$tokdir/$u" unless $u eq '-';
 			$l = "SET $a $u";
 		}
+		elsif ($l =~ /^TXN (\S+)$/)
+		{
+			my $u = $1;
+			$u = "$tokdir/$u" unless $u eq '-';
+			$l = "TXN $u";
+		}
+		elsif ($l =~ /^PIPE (\S+) (.*)$/)
+		{
+			my ($u, $q) = ($1, $2);
+			$u = "$tokdir/$u" unless $u eq '-';
+			$l = "PIPE $u $q";
+		}
 		push @lines, $l;
 	}
 	return join("\n", @lines) . "\n";
@@ -223,10 +235,10 @@ like($out,
 	qr/^SET 1\nRES TUPLES 1\nROW [0-9a-f]{32}\|https:\/\/idp\.example\.com\|wang\|\{analyst,op_agent\}\|/m,
 	'two tokens give the transaction a context');
 
-# An empty submission clears the tokens.
+# An empty submission clears the sticky end user token.
 $out = session(
 	qq{
-	SET access user
+	SET - user
 	SQL $id_only
 	SET - -
 	SQL $id_only
@@ -446,8 +458,8 @@ $out = session(
 like($out, qr/ROW $id_access\nRES TUPLES 1\nROW $id_access\n$/,
 	'the same content in two transactions has the same content ID');
 my $after = sql('postgres', $rows_sql);
-like($after, qr/^\Q$before\E,/,
-	'existing content rows are kept unchanged, new rows appended');
+is($after, $before,
+	'existing content rows are kept unchanged; the same content is not written again');
 
 my $leak = sql('postgres',
 	"SELECT count(*) FROM pg_context WHERE pg_context::text LIKE '%eyJ%'");
@@ -473,12 +485,21 @@ like($out,
 
 $out = session(
 	qq{
-	SET access -
+	SET access user
+	SQL DISCARD ALL
+	SQL SELECT subject || ':' || array_to_string(roles, ',') FROM pg_context_info()
+});
+like($out, qr/RES COMMAND 0\nRES TUPLES 1\nROW wang:analyst\n$/,
+	'DISCARD ALL drops the end user token and keeps the application credential');
+
+$out = session(
+	qq{
+	SET - user
 	SQL DISCARD ALL
 	SQL $id_only
 });
 like($out, qr/RES COMMAND 0\nRES TUPLES 0\n$/,
-	'DISCARD ALL clears the tokens');
+	'DISCARD ALL clears a connection that only had an end user token');
 
 $out = session(
 	qq{
@@ -657,19 +678,22 @@ $node->safe_psql(
 {
 	my $s = start_session();
 	step($s, qq{
-		SET access -
-		SQL PREPARE q AS SELECT id FROM id_dg ORDER BY id
-		SQL EXECUTE q
-		SQL SELECT id_dg_count()
 		SET access_roles_other -
+		SQL PREPARE q AS SELECT id FROM id_dg ORDER BY id
+		TXN user_li
 		SQL EXECUTE q
+		TXN user_li
 		SQL SELECT id_dg_count()
-		SET access -
+		TXN user
+		SQL EXECUTE q
+		TXN user
+		SQL SELECT id_dg_count()
+		TXN user_li
 		SQL EXECUTE q
 		SQL SELECT 'step1'
 	}, qr/ROW step1\n/);
 	like($s->{out},
-		qr/RES TUPLES 2\nROW 1\nROW 3\nRES TUPLES 1\nROW 2\nSET 1\nRES TUPLES 0\nRES TUPLES 1\nROW 0\nSET 1\nRES TUPLES 2\nROW 1\nROW 3\n/,
+		qr/TXN 1\nRES TUPLES 2\nROW 1\nROW 3\nTXN 1\nRES TUPLES 1\nROW 2\nTXN 1\nRES TUPLES 0\nTXN 1\nRES TUPLES 1\nROW 0\nTXN 1\nRES TUPLES 2\nROW 1\nROW 3\n/,
 		'prepared statements and PL/pgSQL plans follow the identity context');
 
 	# a grant change made by another session invalidates the cached plan
@@ -677,9 +701,10 @@ $node->safe_psql(
 		"CREATE OR REPLACE DATA GRANT id_dg_east AS SELECT (id, region) ON id_dg TO analyst"
 	);
 	$out = finish_session($s, qq{
+		TXN user_li
 		SQL EXECUTE q
 	});
-	like($out, qr/ROW step1\nRES TUPLES 3\nROW 1\nROW 2\nROW 3\n$/,
+	like($out, qr/ROW step1\nTXN 1\nRES TUPLES 3\nROW 1\nROW 2\nROW 3\n$/,
 		'a cached plan follows a grant change');
 	$node->safe_psql('postgres',
 		"CREATE OR REPLACE DATA GRANT id_dg_east AS SELECT (id, region) ON id_dg WHERE (region = 'east') TO analyst"
@@ -815,6 +840,221 @@ SQL SELECT 1
 	like($out, qr/ERR .*writable by everyone/,
 		'a key file writable by everyone is refused');
 	chmod 0644, $jwks or die "chmod failed: $!";
+}
+
+###########################################################################
+# Requirement: the application credential is fixed on the connection, end
+# user tokens follow transactions, and a refused transaction-level token
+# does not let work run under the application alone.
+###########################################################################
+
+my $who = q{SELECT subject || ':' || array_to_string(roles, ',') FROM pg_context_info()};
+
+$out = session(qq{
+	SET access -
+	TXN user_li
+	SQL $who
+	SQL $who
+});
+like($out, qr/TXN 1\nRES TUPLES 1\nROW li:analyst\nRES TUPLES 1\nROW wang:analyst\n$/,
+	'a transaction-level token travels with the statement and lasts one transaction');
+
+$out = session(qq{
+	SET access -
+	TXN user_li
+	SQL $who
+	TXN user
+	SQL $who
+});
+like($out, qr/ROW li:analyst\nTXN 1\nRES TUPLES 1\nROW wang:analyst,op_agent\n$/,
+	'each transaction can carry a different end user');
+
+$out = session(qq{
+	SET access user
+	TXN user_li
+	SQL $who
+	SQL $who
+});
+like($out, qr/ROW li:analyst\nRES TUPLES 1\nROW wang:analyst,op_agent\n$/,
+	'after the transaction the sticky end user token applies again');
+
+$out = session(qq{
+	SET access -
+	TXN user_li
+	SQL BEGIN
+	SQL $who
+	SQL $who
+	SQL COMMIT
+	SQL $who
+});
+like($out,
+	qr/RES COMMAND 0\nRES TUPLES 1\nROW li:analyst\nRES TUPLES 1\nROW li:analyst\nRES COMMAND 0\nRES TUPLES 1\nROW wang:analyst\n$/,
+	'the token covers a whole transaction block');
+
+$out = session(qq{
+	SET access -
+	TXN user_li
+	SQL SELEC 1
+	SQL $who
+});
+like($out, qr/ERR .*syntax error.*\nRES TUPLES 1\nROW wang:analyst\n$/,
+	'a token is dropped with its transaction even if no statement ran');
+
+$out = session(qq{
+	SET access -
+	PIPE user_li $who
+});
+like($out, qr/RES TUPLES 1\nROW li:analyst\n$/,
+	'a transaction-level token works in pipeline mode');
+
+# refusal: the connection stays, statements fail until a new token
+$out = session(qq{
+	SET access -
+	TXN badsig
+	SQL BEGIN
+	SQL SELECT 1
+	SQL ROLLBACK
+	SQL SELECT 1
+	TXN user_li
+	SQL $who
+});
+like($out,
+	qr/TXN 1\nRES FATAL\nERR .*transaction identity token was rejected: token signature does not verify\nRES FATAL\nERR .*transaction identity token was rejected.*\nRES COMMAND 0\nRES FATAL\nERR .*transaction identity token was rejected.*\nTXN 1\nRES TUPLES 1\nROW li:analyst\n$/,
+	'a refused token fails every statement but ROLLBACK, until a new token');
+
+$out = session(qq{
+	SET access user
+	TXN badsig
+	SQL SELECT 1
+	SQL DISCARD ALL
+	SQL $who
+});
+like($out, qr/ERR .*was rejected.*\nRES COMMAND 0\nRES TUPLES 1\nROW wang:analyst\n$/,
+	'DISCARD ALL clears the refusal and keeps the application');
+
+$out = session(qq{
+	SET access -
+	TXN badsig
+	SQL SELECT 1
+	TXN -
+	SQL $who
+});
+like($out, qr/ERR .*was rejected.*\nTXN 1\nRES TUPLES 1\nROW wang:analyst\n$/,
+	'an empty transaction-level submission clears the refusal');
+
+$out = session(qq{
+	SET access -
+	SQL BEGIN
+	TXN user_li
+	SQL SELECT 1
+	SQL ROLLBACK
+	SQL SELECT 1
+});
+like($out,
+	qr/TXN 1\nRES FATAL\nERR .*cannot be submitted inside a transaction block\nRES COMMAND 0\nRES FATAL\nERR .*was rejected/,
+	'a transaction-level token inside a transaction block is refused');
+
+# the application: renewal, another application, no access token
+$out = session(qq{
+	SET access -
+	SET access_renew -
+	SQL $who
+	SET access_report -
+	SQL SELECT 1
+});
+like($out, qr/SET 1\nSET 1\nRES TUPLES 1\nROW wang:analyst\nSET 0\nERR .*cannot replace the credential of application "crm".*\nDEAD\n$/,
+	'the same application may renew its credential, another one ends the connection');
+
+$out = session(qq{
+	SET access user
+	SET - user_li
+	SQL $who
+	SET - -
+	SQL $who
+});
+like($out, qr/SET 1\nRES TUPLES 1\nROW li:analyst\nSET 1\nRES TUPLES 1\nROW wang:analyst\n$/,
+	'a submission without an access token keeps the application credential');
+
+# the application claim applies to transaction-level tokens too
+$node->safe_psql(
+	'postgres', qq{
+	SELECT pg_alter_trusted_issuer('https://idp.example.com',
+		'file://$jwks_sql', 'aod', 'roles', 'sub', 3600,
+		ARRAY['sub', 'region'], 'azp', 300, true, true)});
+$out = session(qq{
+	SET access -
+	TXN user_azp_other
+	SQL SELECT 1
+	TXN user_li
+	SQL $who
+});
+like($out, qr/ERR .*application claim "azp" does not match the access token\nTXN 1\nRES TUPLES 1\nROW li:analyst\n$/,
+	'a transaction-level token of another application is refused, the connection stays');
+$node->safe_psql(
+	'postgres', qq{
+	SELECT pg_alter_trusted_issuer('https://idp.example.com',
+		'file://$jwks_sql', 'aod', 'roles', 'sub', 3600,
+		ARRAY['sub', 'region'], NULL, 300, true, true)});
+
+# the verified token cache does not outlive a withdrawn key
+$node->safe_psql(
+	'postgres', qq{
+	SELECT pg_alter_trusted_issuer('https://idp.example.com',
+		'file://$jwks_sql', 'aod', 'roles', 'sub', 3600,
+		ARRAY['sub', 'region'], NULL, 0, true, true)});
+{
+	my $s = start_session();
+	step($s, qq{
+		SET access -
+		TXN user_li
+		SQL SELECT 'cached'
+	}, qr/ROW cached\n/);
+	copy("$tokdir/jwks_k2_only.json", $jwks) or die "copy failed: $!";
+	$out = finish_session($s, qq{
+		SQL SELECT pg_sleep(2)
+		TXN user_li
+		SQL $who
+	});
+	like($out, qr/ERR .*was rejected: public key "k1" of issuer .* was not found/,
+		'a cached token is refused once its key is withdrawn');
+	copy("$tokdir/jwks.json", $jwks) or die "copy failed: $!";
+}
+$node->safe_psql(
+	'postgres', qq{
+	SELECT pg_alter_trusted_issuer('https://idp.example.com',
+		'file://$jwks_sql', 'aod', 'roles', 'sub', 3600,
+		ARRAY['sub', 'region'], NULL, 300, true, true)});
+
+# a key file older than jwks_ttl still serves two tokens verified in the
+# same second (the access token and the end user token)
+utime(time() - 3600, time() - 3600, $jwks) or die "utime failed: $!";
+$out = session(qq{
+	SET access user
+	SQL $who
+});
+like($out, qr/SET 1\nRES TUPLES 1\nROW wang:analyst,op_agent\n$/,
+	'an old, unchanged key file serves two tokens in the same second');
+
+# a superuser cannot submit either kind of token
+{
+	my $su = sql('postgres', 'SELECT current_user');
+	my $offset = -s $node->logfile;
+	$out = session(qq{
+	TXN user_li
+	SQL SELECT 1
+}, user => $su);
+	# On Windows the error can be lost: the server exits with the query
+	# still unread, and the socket is reset.  The server log has the reason.
+	like($out,
+		qr/TXN 1\nRES FATAL\nERR .*(cannot be used by a superuser|server closed the connection).*\nDEAD\n$/,
+		'a superuser submitting a transaction-level token is disconnected');
+	ok($node->log_contains('identity tokens cannot be used by a superuser', $offset),
+		'the reason is a superuser submitting a token');
+	$out = session(qq{
+	SET access -
+}, user => $su);
+	like($out, qr/SET 0\nERR .*cannot be used by a superuser/,
+		'a superuser submitting a connection-level token is disconnected');
 }
 
 ###########################################################################

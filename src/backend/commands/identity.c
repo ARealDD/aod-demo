@@ -24,9 +24,11 @@
 #include <unistd.h>
 #endif
 
+#include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/parallel.h"
 #include "access/table.h"
+#include "access/xact.h"
 #include "catalog/indexing.h"
 #include "catalog/pg_context.h"
 #include "catalog/pg_datarole.h"
@@ -43,6 +45,7 @@
 #include "tcop/utility.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/json.h"
 #include "utils/jsonb.h"
 #include "utils/memutils.h"
@@ -65,12 +68,29 @@
 /*
  * The tokens carried by the current connection.  They are backend-private
  * state, deliberately not a GUC: SQL must not be able to establish an
- * identity (E11).  A transaction builds its context from these tokens and
- * forgets it at COMMIT/ROLLBACK; the tokens themselves survive until the
- * connection is reset or the frontend submits new ones.
+ * identity (E11).
+ *
+ * identity_access_token is the application credential.  The first one
+ * submitted fixes the connection's application (fixed_app_issuer and
+ * fixed_app_id); later ones may only renew it.  identity_end_user_token is
+ * the sticky end user token of the connection-level message.
+ * txn_user_token is the transaction-level end user token, used by the next
+ * transaction only.  txn_failure holds the reason a transaction-level token
+ * was refused; while it is set, statements are refused too.
  */
 static char *identity_access_token = NULL;
 static char *identity_end_user_token = NULL;
+static char *fixed_app_issuer = NULL;
+static char *fixed_app_id = NULL;
+static char *txn_user_token = NULL;
+static char *txn_failure = NULL;
+static bool txn_identity_used = false;
+
+/*
+ * Errors of connection-level submissions end the connection; those of
+ * transaction-level ones are caught and recorded in txn_failure.
+ */
+static int	identity_reject_level = FATAL;
 
 static void check_issuer_admin(void);
 static void ensure_arg_not_null(FunctionCallInfo fcinfo, int argno,
@@ -94,7 +114,7 @@ static void fill_issuer_values(Oid oid, Datum *values, bool *nulls,
  */
 
 #define IDENTITY_REJECT(...) \
-	ereport(FATAL, \
+	ereport(identity_reject_level, \
 			(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION), \
 			 errmsg(__VA_ARGS__)))
 
@@ -134,6 +154,7 @@ typedef struct IdentityContext
 	bool		active;
 	char	   *app_issuer;
 	char	   *client_id;
+	char	   *app_id;			/* client_id, or the access token's user */
 	char	   *issuer;
 	char	   *subject;
 	List	   *roles;
@@ -149,7 +170,20 @@ typedef struct IdentityContext
 /* true while the current transaction has an established context */
 static bool context_in_xact = false;
 
-static IdentityContext current_identity;
+/*
+ * The identities available to transactions, built when tokens are submitted:
+ *   conn_identity  application credential plus the sticky end user token
+ *                  (or either one alone)
+ *   app_identity   the application credential alone; conn_identity falls
+ *                  back to it when DISCARD ALL drops the sticky token
+ *   txn_identity   application credential plus the transaction-level end
+ *                  user token
+ * current_identity is the one used by the current transaction.
+ */
+static IdentityContext conn_identity;
+static IdentityContext app_identity;
+static IdentityContext txn_identity;
+static IdentityContext *current_identity = NULL;
 
 #ifdef USE_OPENSSL
 typedef struct CachedKey
@@ -159,27 +193,32 @@ typedef struct CachedKey
 } CachedKey;
 
 /*
- * The key set of one issuer, as read from its file.  file_mtime is the
- * mtime of the last successfully read file; the set is used until
- * jwks_ttl seconds after it.  attempt_at is when the file was last read,
- * successfully or not, and error explains the last failure.
+ * The key set of one issuer, as read from its file.  loaded_at is when the
+ * file was last read successfully; the set is used until jwks_ttl seconds
+ * after it.  attempt_at is when the file was last read, successfully or
+ * not, and error explains the last failure.  file_mtime is kept for the
+ * log only.
  */
 typedef struct IssuerKeys
 {
 	char	   *iss;
 	List	   *keys;			/* CachedKey * */
+	pg_time_t	loaded_at;
 	pg_time_t	file_mtime;
 	pg_time_t	attempt_at;
 	char	   *error;
+	uint64		generation;		/* changes with every successful read */
 } IssuerKeys;
 
 static List *identity_key_cache = NIL;
+static uint64 identity_key_generation = 0;
 
 static void clear_cached_keys(IssuerKeys *entry);
 static void forget_issuer_keys(const char *iss);
 #endif
 
 static MemoryContext identity_memory = NULL;
+static MemoryContext txn_identity_memory = NULL;
 
 static MemoryContext
 get_identity_memory(void)
@@ -764,6 +803,8 @@ refresh_issuer_keys(IssuerKeys *entry, const TrustedIssuer *issuer)
 	}
 
 	entry->file_mtime = mtime;
+	entry->loaded_at = entry->attempt_at;
+	entry->generation = ++identity_key_generation;
 	if (entry->error != NULL)
 	{
 		pfree(entry->error);
@@ -784,12 +825,13 @@ failed:
 /*
  * get_issuer_key -- return the key whose kid is named by the token
  *
- * A fresh key set answers without touching the file.  After jwks_ttl seconds
- * it is stale and read again, even when the kid is present: a rotated or
- * withdrawn key must not outlive the interval.  A kid miss reads immediately.
- * Repeated reads are spaced by JWKS_RETRY_SECONDS, which also keeps a failing
- * file from being reopened in a loop.  A failed read never falls back to the
- * keys read before it.
+ * A fresh key set answers without touching the file.  jwks_ttl seconds after
+ * the last successful read it is stale and read again, even when the kid is
+ * present: a rotated or withdrawn key must not outlive the interval.  A kid
+ * miss reads immediately.  Reads are spaced by JWKS_RETRY_SECONDS, which also
+ * keeps a failing file from being reopened in a loop; within that interval
+ * the answer comes from the set just read.  A failed read never falls back
+ * to the keys read before it.
  */
 static EVP_PKEY *
 get_issuer_key(const TrustedIssuer *issuer, const char *kid)
@@ -801,18 +843,22 @@ get_issuer_key(const TrustedIssuer *issuer, const char *kid)
 	entry = find_issuer_keys(issuer->iss);
 
 	if (entry != NULL && entry->error == NULL &&
-		now <= entry->file_mtime + issuer->jwks_ttl)
+		now <= entry->loaded_at + issuer->jwks_ttl)
 	{
 		key = lookup_cached_key(entry, kid);
 		if (key != NULL)
 			return key->pkey;
 	}
 
+	/* read moments ago: answer from that read rather than reading again */
 	if (entry != NULL && now - entry->attempt_at < JWKS_RETRY_SECONDS)
 	{
 		if (entry->error != NULL)
 			IDENTITY_REJECT("public keys of issuer \"%s\" are unavailable: %s",
 							issuer->iss, entry->error);
+		key = lookup_cached_key(entry, kid);
+		if (key != NULL)
+			return key->pkey;
 		IDENTITY_REJECT("public key \"%s\" of issuer \"%s\" was not found in \"%s\"",
 						kid, issuer->iss, issuer->jwks_uri);
 	}
@@ -904,6 +950,13 @@ forget_issuer_keys(const char *iss)
 {
 }
 
+static void *
+get_issuer_key(const TrustedIssuer *issuer, const char *kid)
+{
+	IDENTITY_REJECT("identity tokens require a build with OpenSSL");
+	return NULL;
+}
+
 static void
 verify_token_signature(const TrustedIssuer *issuer, const char *alg,
 					   const char *kid, const char *input, int input_len,
@@ -913,6 +966,112 @@ verify_token_signature(const TrustedIssuer *issuer, const char *alg,
 }
 
 #endif							/* USE_OPENSSL */
+
+/*
+ * issuer_key_generation -- the generation of an issuer's cached key set
+ *
+ * 0 when the set is not cached or its last read failed.
+ */
+static uint64
+issuer_key_generation(const char *iss)
+{
+#ifdef USE_OPENSSL
+	IssuerKeys *entry = find_issuer_keys(iss);
+
+	if (entry != NULL && entry->error == NULL)
+		return entry->generation;
+#endif
+	return 0;
+}
+
+/*
+ * The verified token cache.  A token whose signature was verified against a
+ * key set keeps that result while the same key set is in use, so that a
+ * token submitted again (typically a transaction-level end user token) is
+ * not verified again.  Everything else (issuer, expiry, audience, roles) is
+ * checked on every use.
+ */
+typedef struct VerifiedToken
+{
+	char	   *token;
+	char	   *iss;
+	char	   *kid;
+	Jsonb	   *payload;
+	uint64		generation;
+} VerifiedToken;
+
+#define VERIFIED_TOKEN_CACHE_SIZE 64
+
+static List *verified_tokens = NIL;	/* most recently used first */
+
+static void
+free_verified_token(VerifiedToken *vt)
+{
+	pfree(vt->token);
+	pfree(vt->iss);
+	pfree(vt->kid);
+	pfree(vt->payload);
+	pfree(vt);
+}
+
+static VerifiedToken *
+find_verified_token(const char *token)
+{
+	ListCell   *lc;
+
+	foreach(lc, verified_tokens)
+	{
+		VerifiedToken *vt = lfirst(lc);
+
+		if (strcmp(vt->token, token) == 0)
+		{
+			MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+
+			verified_tokens = foreach_delete_current(verified_tokens, lc);
+			verified_tokens = lcons(vt, verified_tokens);
+			MemoryContextSwitchTo(oldcxt);
+			return vt;
+		}
+	}
+	return NULL;
+}
+
+static void
+forget_verified_token(VerifiedToken *vt)
+{
+	verified_tokens = list_delete_ptr(verified_tokens, vt);
+	free_verified_token(vt);
+}
+
+static void
+remember_verified_token(const char *token, const char *iss, const char *kid,
+						Jsonb *payload, uint64 generation)
+{
+	MemoryContext oldcxt;
+	VerifiedToken *vt;
+
+	if (generation == 0)
+		return;
+
+	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	vt = palloc(sizeof(VerifiedToken));
+	vt->token = pstrdup(token);
+	vt->iss = pstrdup(iss);
+	vt->kid = pstrdup(kid);
+	vt->payload = palloc(VARSIZE_ANY(payload));
+	memcpy(vt->payload, payload, VARSIZE_ANY(payload));
+	vt->generation = generation;
+	verified_tokens = lcons(vt, verified_tokens);
+
+	if (list_length(verified_tokens) > VERIFIED_TOKEN_CACHE_SIZE)
+	{
+		VerifiedToken *last = llast(verified_tokens);
+
+		verified_tokens = list_delete_last(verified_tokens);
+		free_verified_token(last);
+	}
+	MemoryContextSwitchTo(oldcxt);
+}
 
 /*
  * token_aud_matches -- does the payload carry the expected audience?
@@ -978,8 +1137,35 @@ parse_and_validate_token(const char *token, bool is_access,
 	int64		nbf;
 	ListCell   *lc;
 
+	VerifiedToken *vt;
+
 	memset(out, 0, sizeof(*out));
 
+	/*
+	 * A token verified before against the same key set skips the signature
+	 * check; the key must still be current (a stale set is read again
+	 * here).
+	 */
+	vt = find_verified_token(token);
+	if (vt != NULL)
+	{
+		iss = pstrdup(vt->iss);
+		kid = pstrdup(vt->kid);
+		payload = palloc(VARSIZE_ANY(vt->payload));
+		memcpy(payload, vt->payload, VARSIZE_ANY(vt->payload));
+
+		if (!load_trusted_issuer(iss, &issuer))
+			IDENTITY_REJECT("issuer \"%s\" is not trusted", iss);
+		(void) get_issuer_key(&issuer, kid);
+		if (issuer_key_generation(iss) != vt->generation)
+		{
+			forget_verified_token(vt);
+			vt = NULL;
+		}
+	}
+
+	if (vt == NULL)
+	{
 	dot1 = strchr(token, '.');
 	dot2 = dot1 ? strchr(dot1 + 1, '.') : NULL;
 	if (dot1 == NULL || dot2 == NULL)
@@ -1016,6 +1202,10 @@ parse_and_validate_token(const char *token, bool is_access,
 
 	verify_token_signature(&issuer, alg, kid, signed_input,
 						   (int) strlen(signed_input), sig, siglen);
+
+	remember_verified_token(token, iss, kid, payload,
+							issuer_key_generation(iss));
+	}
 
 	/*
 	 * exp is required unless the issuer is in transition.  A token without
@@ -1284,7 +1474,31 @@ content_id_of(const char *canonical)
 	return pstrdup(hex);
 }
 
-/* append the context content to pg_context; there is no update path */
+/* is a content ID already recorded in pg_context? */
+static bool
+context_content_exists(const char *content_id)
+{
+	Relation	rel;
+	ScanKeyData key;
+	SysScanDesc scan;
+	bool		found;
+
+	rel = table_open(ContextRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_context_ctxid, BTEqualStrategyNumber,
+				F_TEXTEQ, CStringGetTextDatum(content_id));
+	scan = systable_beginscan(rel, ContextIdIndexId, true, NULL, 1, &key);
+	found = HeapTupleIsValid(systable_getnext(scan));
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return found;
+}
+
+/*
+ * append the context content to pg_context; there is no update path.  A
+ * content that is already recorded is not written again, so that a
+ * transaction-level token submitted for every transaction does not add a row
+ * each time.
+ */
 static void
 record_context_content(IdentityContext *ctx)
 {
@@ -1298,6 +1512,9 @@ record_context_content(IdentityContext *ctx)
 	int			i = 0;
 	ListCell   *lc;
 	HeapTuple	tup;
+
+	if (context_content_exists(ctx->content_id))
+		return;
 
 	roledatums = palloc(sizeof(Datum) * (nroles > 0 ? nroles : 1));
 	foreach(lc, ctx->roles)
@@ -1323,11 +1540,15 @@ record_context_content(IdentityContext *ctx)
 }
 
 /*
- * build_identity_context -- validate the submitted tokens and record the
- * identity they describe
+ * build_identity_context -- validate tokens and describe the identity they
+ * carry
+ *
+ * The result is written to *out and allocated in cxt.  Errors are raised at
+ * identity_reject_level.  Must run inside a transaction.
  */
 static void
-build_identity_context(const char *access_token, const char *end_user_token)
+build_identity_context(const char *access_token, const char *end_user_token,
+					   IdentityContext *out, MemoryContext cxt)
 {
 	ParsedToken access;
 	ParsedToken user;
@@ -1369,115 +1590,293 @@ build_identity_context(const char *access_token, const char *end_user_token)
 	if (have_access && have_user)
 		expiry = Min(access.expiry, user.expiry);
 
-	oldcxt = MemoryContextSwitchTo(get_identity_memory());
+	oldcxt = MemoryContextSwitchTo(cxt);
 
-	memset(&current_identity, 0, sizeof(current_identity));
+	memset(out, 0, sizeof(*out));
 
-	current_identity.issuer = pstrdup(effective->iss);
-	current_identity.subject = pstrdup(effective->user);
-	current_identity.expiry = expiry;
-	current_identity.active = true;
+	out->issuer = pstrdup(effective->iss);
+	out->subject = pstrdup(effective->user);
+	out->expiry = expiry;
+	out->active = true;
 
 	if (have_access)
 	{
-		current_identity.app_issuer = pstrdup(access.iss);
-		current_identity.client_id = access.client_id ?
-			pstrdup(access.client_id) : NULL;
+		out->app_issuer = pstrdup(access.iss);
+		out->client_id = access.client_id ? pstrdup(access.client_id) : NULL;
+		out->app_id = pstrdup(access.client_id ? access.client_id : access.user);
 	}
 
 	if (have_access)
-		add_roles(&current_identity.roles, access.roles);
+		add_roles(&out->roles, access.roles);
 	if (have_user)
-		add_roles(&current_identity.roles, user.roles);
+		add_roles(&out->roles, user.roles);
 
-	foreach(lc, current_identity.roles)
+	foreach(lc, out->roles)
 	{
 		Oid			roleoid;
 
 		roleoid = GetSysCacheOid1(DATAROLENAME, Anum_pg_datarole_oid,
 								  CStringGetDatum((char *) lfirst(lc)));
 		if (OidIsValid(roleoid))
-			current_identity.role_oids =
-				lappend_oid(current_identity.role_oids, roleoid);
+			out->role_oids = lappend_oid(out->role_oids, roleoid);
 	}
 
 	foreach(lc, effective_issuer.claims)
-		current_identity.claim_keys =
-			lappend(current_identity.claim_keys, pstrdup(lfirst(lc)));
+		out->claim_keys = lappend(out->claim_keys, pstrdup(lfirst(lc)));
 
-	current_identity.claims = jsonb_copy(effective->payload);
-	current_identity.claims_text = build_claims_text(effective->payload,
-													 effective_issuer.claims);
-	current_identity.claims_json = jsonb_parse(current_identity.claims_text);
-	current_identity.content_id = content_id_of(build_canonical(&current_identity));
+	out->claims = jsonb_copy(effective->payload);
+	out->claims_text = build_claims_text(effective->payload,
+										 effective_issuer.claims);
+	out->claims_json = jsonb_parse(out->claims_text);
+	out->content_id = content_id_of(build_canonical(out));
 
 	MemoryContextSwitchTo(oldcxt);
 
 	/* the temporary transaction has no active snapshot yet */
 	PushActiveSnapshot(GetTransactionSnapshot());
-	record_context_content(&current_identity);
+	record_context_content(out);
 	PopActiveSnapshot();
 }
 
+static MemoryContext
+new_identity_memory(const char *name)
+{
+	return AllocSetContextCreate(TopMemoryContext, name,
+								 ALLOCSET_SMALL_SIZES);
+}
+
+/* forget the transaction-level token and the identity built from it */
+static void
+clear_txn_identity(void)
+{
+	if (txn_identity_memory != NULL)
+		MemoryContextDelete(txn_identity_memory);
+	txn_identity_memory = NULL;
+	memset(&txn_identity, 0, sizeof(txn_identity));
+	txn_user_token = NULL;
+	txn_identity_used = false;
+	if (current_identity == &txn_identity)
+		current_identity = NULL;
+}
+
+static void
+clear_txn_failure(void)
+{
+	if (txn_failure != NULL)
+		pfree(txn_failure);
+	txn_failure = NULL;
+}
+
+static void
+set_txn_failure(const char *reason)
+{
+	clear_txn_failure();
+	txn_failure = MemoryContextStrdup(TopMemoryContext, reason);
+	ereport(LOG,
+			(errmsg("transaction identity token rejected: %s", reason)));
+}
+
 /*
- * set_identity_tokens -- validate the tokens submitted by the frontend
+ * set_identity_tokens -- the connection-level submission
  *
- * A failure is reported as FATAL: the connection is ended rather than
- * continuing without a context (D3).  An empty submission clears both
- * tokens and the identity built from them.
+ * The access token is the application credential.  When absent, the one
+ * already on the connection stays; when present, the first one fixes the
+ * connection's application and later ones may only renew it.  The end user
+ * token replaces the sticky one (absent clears it).  A failure is reported
+ * as FATAL: the connection is ended rather than continuing without the
+ * identity it asked for.
  */
 void
 set_identity_tokens(const char *access_token, const char *end_user_token)
 {
 	bool		have_access = (access_token != NULL && access_token[0] != '\0');
 	bool		have_user = (end_user_token != NULL && end_user_token[0] != '\0');
-	MemoryContext oldcxt;
+	char	   *new_access;
+	char	   *new_user;
+	MemoryContext newcxt;
+	MemoryContext newtxncxt = NULL;
+	IdentityContext new_conn;
+	IdentityContext new_app;
+	IdentityContext new_txn;
 
-	clear_identity_tokens();
+	identity_reject_level = FATAL;
 
-	if (!have_access && !have_user)
-		return;
+	newcxt = new_identity_memory("identity tokens");
+	new_access = have_access ? MemoryContextStrdup(newcxt, access_token) :
+		identity_access_token ? MemoryContextStrdup(newcxt, identity_access_token) :
+		NULL;
+	new_user = have_user ? MemoryContextStrdup(newcxt, end_user_token) : NULL;
 
-	oldcxt = MemoryContextSwitchTo(get_identity_memory());
-	identity_access_token = have_access ? pstrdup(access_token) : NULL;
-	identity_end_user_token = have_user ? pstrdup(end_user_token) : NULL;
-	MemoryContextSwitchTo(oldcxt);
+	memset(&new_conn, 0, sizeof(new_conn));
+	memset(&new_app, 0, sizeof(new_app));
+	memset(&new_txn, 0, sizeof(new_txn));
 
-	/*
-	 * Everything below may read the catalogs, so it runs in a transaction of
-	 * its own; the message is only accepted outside a transaction block.
-	 */
-	StartTransactionCommand();
+	if (new_access != NULL || new_user != NULL)
+	{
+		/*
+		 * Everything below may read the catalogs, so it runs in a
+		 * transaction of its own; the message is only accepted outside a
+		 * transaction block.
+		 */
+		StartTransactionCommand();
 
-	/* a superuser session is the maintenance path; it carries no context */
-	if (superuser())
-		IDENTITY_REJECT("identity tokens cannot be used by a superuser");
+		/* a superuser session is the maintenance path; it carries no context */
+		if (superuser())
+			IDENTITY_REJECT("identity tokens cannot be used by a superuser");
 
-	build_identity_context(identity_access_token, identity_end_user_token);
-	CommitTransactionCommand();
-}
+		build_identity_context(new_access, new_user, &new_conn, newcxt);
 
-void
-clear_identity_tokens(void)
-{
+		if (new_access != NULL)
+		{
+			if (new_user != NULL)
+				build_identity_context(new_access, NULL, &new_app, newcxt);
+			else
+				new_app = new_conn;
+
+			if (fixed_app_issuer != NULL &&
+				(strcmp(fixed_app_issuer, new_app.app_issuer) != 0 ||
+				 strcmp(fixed_app_id, new_app.app_id) != 0))
+				IDENTITY_REJECT("access token of application \"%s\" from issuer \"%s\" cannot replace the credential of application \"%s\" from issuer \"%s\" on this connection",
+								new_app.app_id, new_app.app_issuer,
+								fixed_app_id, fixed_app_issuer);
+		}
+
+		/* a pending transaction-level token follows the new credential */
+		if (txn_user_token != NULL)
+		{
+			newtxncxt = new_identity_memory("transaction identity");
+			build_identity_context(new_access, txn_user_token, &new_txn,
+								   newtxncxt);
+		}
+
+		CommitTransactionCommand();
+	}
+
+	if (new_access != NULL && fixed_app_issuer == NULL)
+	{
+		fixed_app_issuer = MemoryContextStrdup(TopMemoryContext,
+											   new_app.app_issuer);
+		fixed_app_id = MemoryContextStrdup(TopMemoryContext, new_app.app_id);
+	}
+
+	if (newtxncxt != NULL)
+	{
+		char	   *token = MemoryContextStrdup(newtxncxt, txn_user_token);
+
+		MemoryContextDelete(txn_identity_memory);
+		txn_identity_memory = newtxncxt;
+		txn_identity = new_txn;
+		txn_user_token = token;
+	}
+
 	if (identity_memory != NULL)
-		MemoryContextReset(identity_memory);
-	memset(&current_identity, 0, sizeof(current_identity));
-	identity_access_token = NULL;
-	identity_end_user_token = NULL;
+		MemoryContextDelete(identity_memory);
+	identity_memory = newcxt;
+	identity_access_token = new_access;
+	identity_end_user_token = new_user;
+	conn_identity = new_conn;
+	app_identity = new_app;
 }
 
 /*
- * get_identity_tokens -- report the tokens carried by this connection
+ * set_transaction_identity_token -- the transaction-level submission
  *
- * Returns true when at least one token is present.
+ * The token is checked at once.  Success produces no reply: the token is
+ * kept for the next transaction.  A failure is recorded and reported on the
+ * next statement; until the frontend submits another token (or an empty
+ * one) or runs DISCARD ALL, statements are refused, so the work meant for
+ * that user never runs under the application's identity alone.
  */
-bool
-get_identity_tokens(const char **access_token, const char **end_user_token)
+void
+set_transaction_identity_token(const char *end_user_token)
 {
-	*access_token = identity_access_token;
-	*end_user_token = identity_end_user_token;
-	return identity_access_token != NULL || identity_end_user_token != NULL;
+	bool		have_user = (end_user_token != NULL && end_user_token[0] != '\0');
+	MemoryContext callercxt = CurrentMemoryContext;
+	MemoryContext newcxt;
+	IdentityContext new_txn;
+	ErrorData  *edata = NULL;
+
+	clear_txn_identity();
+	clear_txn_failure();
+
+	if (!have_user)
+		return;
+
+	if (IsTransactionOrTransactionBlock())
+	{
+		set_txn_failure("identity tokens cannot be submitted inside a transaction block");
+		return;
+	}
+
+	newcxt = new_identity_memory("transaction identity");
+	memset(&new_txn, 0, sizeof(new_txn));
+
+	identity_reject_level = ERROR;
+	PG_TRY();
+	{
+		StartTransactionCommand();
+
+		/* not caught: FATAL does not return through PG_CATCH */
+		if (superuser())
+			ereport(FATAL,
+					(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+					 errmsg("identity tokens cannot be used by a superuser")));
+
+		build_identity_context(identity_access_token, end_user_token,
+							   &new_txn, newcxt);
+		CommitTransactionCommand();
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(callercxt);
+		edata = CopyErrorData();
+		FlushErrorState();
+		AbortCurrentTransaction();
+	}
+	PG_END_TRY();
+	identity_reject_level = FATAL;
+
+	if (edata != NULL)
+	{
+		MemoryContextDelete(newcxt);
+		set_txn_failure(edata->message);
+		FreeErrorData(edata);
+		return;
+	}
+
+	txn_identity_memory = newcxt;
+	txn_identity = new_txn;
+	txn_user_token = MemoryContextStrdup(newcxt, end_user_token);
+}
+
+/*
+ * identity_discard_all -- DISCARD ALL drops the end user tokens
+ *
+ * The application credential stays: the connection still belongs to its
+ * application.  The rest of the DISCARD ALL statement runs without a
+ * context, so that it can reset the session parameters that a context
+ * freezes.
+ */
+void
+identity_discard_all(void)
+{
+	clear_txn_identity();
+	clear_txn_failure();
+	identity_end_user_token = NULL;
+	conn_identity = app_identity;
+	context_in_xact = false;
+	current_identity = NULL;
+}
+
+/* the identity the next (or current) transaction uses */
+static IdentityContext *
+select_identity(void)
+{
+	if (txn_identity.active)
+		return &txn_identity;
+	if (conn_identity.active)
+		return &conn_identity;
+	return NULL;
 }
 
 
@@ -1742,30 +2141,43 @@ pg_drop_trusted_issuer(PG_FUNCTION_ARGS)
 }
 
 
+static void
+report_txn_failure(void)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+			 errmsg("transaction identity token was rejected: %s", txn_failure),
+			 errhint("Submit a new transaction identity token, submit an empty one, or run DISCARD ALL.")));
+}
+
 /*
  * identity_statement_start -- establish the transaction's context
  *
  * Called before each statement, inside its transaction.  A token that has
  * reached its expiry stops the statement instead of letting the request run
- * under a stale identity.
+ * under a stale identity; so does a refused transaction-level token.
  */
 void
 identity_statement_start(void)
 {
-	const char *access_token;
-	const char *end_user_token;
+	IdentityContext *ident;
 
 	context_in_xact = false;
+	current_identity = NULL;
 
-	if (!get_identity_tokens(&access_token, &end_user_token) ||
-		!current_identity.active)
+	if (txn_failure != NULL)
+		report_txn_failure();
+
+	ident = select_identity();
+	if (ident == NULL)
 		return;
 
-	if (GetCurrentTimestamp() >= current_identity.expiry)
+	if (GetCurrentTimestamp() >= ident->expiry)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 				 errmsg("identity token has expired")));
 
+	current_identity = ident;
 	context_in_xact = true;
 }
 
@@ -1774,22 +2186,51 @@ identity_statement_start(void)
  *
  * COMMIT, ROLLBACK and DISCARD must still run after the tokens have expired:
  * otherwise a transaction that reached the expiry could never be ended, and
- * connection-pool resets could never clear the tokens.
+ * connection-pool resets could never clear the tokens.  After a refused
+ * transaction-level token only the statements that end a transaction or
+ * reset the session run (allowed_after_failure).
  */
 void
-identity_transaction_statement(void)
+identity_transaction_statement(bool allowed_after_failure)
 {
-	const char *access_token;
-	const char *end_user_token;
+	IdentityContext *ident;
 
-	context_in_xact = get_identity_tokens(&access_token, &end_user_token) &&
-		current_identity.active;
+	context_in_xact = false;
+	current_identity = NULL;
+
+	if (txn_failure != NULL && !allowed_after_failure)
+		report_txn_failure();
+
+	ident = select_identity();
+	if (ident == NULL)
+		return;
+
+	current_identity = ident;
+	context_in_xact = true;
+}
+
+/*
+ * identity_client_transaction_start -- a frontend request starts or continues
+ * a transaction
+ *
+ * The pending transaction-level token now belongs to this transaction and is
+ * dropped when it ends, even if no statement of it ran (for instance after a
+ * syntax error).
+ */
+void
+identity_client_transaction_start(void)
+{
+	if (txn_identity.active)
+		txn_identity_used = true;
 }
 
 void
 identity_transaction_end(void)
 {
 	context_in_xact = false;
+	current_identity = NULL;
+	if (txn_identity_used)
+		clear_txn_identity();
 }
 
 /*
@@ -1815,7 +2256,8 @@ identity_context_active(void)
 {
 	if (IsParallelWorker())
 		return parallel_context_active;
-	return context_in_xact && current_identity.active;
+	return context_in_xact && current_identity != NULL &&
+		current_identity->active;
 }
 
 /*
@@ -1942,21 +2384,24 @@ get_identity_role_oids(void)
 {
 	if (!identity_context_active())
 		return NIL;
-	return current_identity.role_oids;
+	return current_identity->role_oids;
 }
 
 /*
- * identity_content_id -- content ID of the tokens on this connection
+ * identity_content_id -- content ID of the identity in use
  *
- * The ID is known as soon as tokens have been submitted, whether or not the
- * current transaction has a context; it is NULL when no tokens are set.
+ * Within a statement this is the current transaction's context; otherwise
+ * the identity the next transaction would use.  NULL when there is none.
  */
 const char *
 identity_content_id(void)
 {
-	if (!current_identity.active)
+	IdentityContext *ident;
+
+	ident = context_in_xact ? current_identity : select_identity();
+	if (ident == NULL || !ident->active)
 		return NULL;
-	return current_identity.content_id;
+	return ident->content_id;
 }
 
 /*
@@ -1966,9 +2411,9 @@ identity_content_id(void)
 static Jsonb *
 context_claims(void)
 {
-	if (!context_in_xact || !current_identity.active)
+	if (!identity_context_active() || IsParallelWorker())
 		return NULL;
-	return current_identity.claims_json;
+	return current_identity->claims_json;
 }
 
 /*
@@ -2053,25 +2498,26 @@ pg_context_info(PG_FUNCTION_ARGS)
 	tupdesc = rsinfo->setDesc;
 	tupstore = rsinfo->setResult;
 
-	if (!context_in_xact || !current_identity.active)
+	if (!context_in_xact || current_identity == NULL ||
+		!current_identity->active)
 		return (Datum) 0;
 
 	memset(nulls, false, sizeof(nulls));
 
-	values[0] = CStringGetTextDatum(current_identity.content_id);
-	values[1] = CStringGetTextDatum(current_identity.issuer);
-	values[2] = CStringGetTextDatum(current_identity.subject);
+	values[0] = CStringGetTextDatum(current_identity->content_id);
+	values[1] = CStringGetTextDatum(current_identity->issuer);
+	values[2] = CStringGetTextDatum(current_identity->subject);
 
-	nroles = list_length(current_identity.roles);
+	nroles = list_length(current_identity->roles);
 	roledatums = palloc(sizeof(Datum) * (nroles > 0 ? nroles : 1));
-	foreach(lc, current_identity.roles)
+	foreach(lc, current_identity->roles)
 		roledatums[i++] = CStringGetTextDatum((char *) lfirst(lc));
 	rolesarr = construct_array(roledatums, nroles, TEXTOID, -1, false,
 							   TYPALIGN_INT);
 	values[3] = PointerGetDatum(rolesarr);
 
 	values[4] = DirectFunctionCall1(jsonb_in,
-									CStringGetDatum(current_identity.claims_text));
+									CStringGetDatum(current_identity->claims_text));
 
 	tuplestore_putvalues(tupstore, tupdesc, values, nulls);
 

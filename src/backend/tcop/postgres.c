@@ -185,6 +185,7 @@ static bool IsTransactionExitStmtList(List *pstmts);
 static bool IsTransactionStmtList(List *pstmts);
 static bool IdentityStatementsExempt(List *raw_parsetree_list);
 static bool IdentityPortalExempt(List *stmts);
+static bool IdentityAllowedAfterFailure(Node *stmt);
 static void drop_unnamed_stmt(void);
 static void log_disconnections(int code, Datum arg);
 static void enable_statement_timeout(void);
@@ -442,6 +443,7 @@ SocketBackend(StringInfo inBuf)
 			break;
 
 		case PqMsg_SetIdentity:
+		case PqMsg_SetTransactionIdentity:
 			maxmsglen = PQ_LARGE_MESSAGE_LIMIT;
 			doing_extended_query_message = false;
 			break;
@@ -1079,7 +1081,14 @@ exec_simple_query(const char *query_string)
 	 * clear the tokens.
 	 */
 	if (IdentityStatementsExempt(parsetree_list))
-		identity_transaction_statement();
+	{
+		bool		allowed = true;
+		ListCell   *lc;
+
+		foreach(lc, parsetree_list)
+			allowed &= IdentityAllowedAfterFailure(lfirst_node(RawStmt, lc)->stmt);
+		identity_transaction_statement(allowed);
+	}
 	else
 		identity_statement_start();
 
@@ -2236,7 +2245,19 @@ exec_execute_message(const char *portal_name, long max_rows)
 	start_xact_command();
 
 	if (is_xact_command || IdentityPortalExempt(portal->stmts))
-		identity_transaction_statement();
+	{
+		bool		allowed = true;
+		ListCell   *lc;
+
+		foreach(lc, portal->stmts)
+		{
+			PlannedStmt *pstmt = lfirst_node(PlannedStmt, lc);
+
+			allowed &= pstmt->commandType == CMD_UTILITY &&
+				IdentityAllowedAfterFailure(pstmt->utilityStmt);
+		}
+		identity_transaction_statement(allowed);
+	}
 	else
 		identity_statement_start();
 
@@ -2810,6 +2831,9 @@ exec_describe_portal_message(const char *portal_name)
 static void
 start_xact_command(void)
 {
+	/* a pending transaction-level identity token now belongs to it */
+	identity_client_transaction_start();
+
 	if (!xact_started)
 	{
 		StartTransactionCommand();
@@ -2959,6 +2983,31 @@ IdentityPortalExempt(List *stmts)
 			(IsA(pstmt->utilityStmt, TransactionStmt) ||
 			 IsA(pstmt->utilityStmt, DiscardStmt)))
 			return true;
+	}
+	return false;
+}
+
+/*
+ * IdentityAllowedAfterFailure -- may this statement run after a refused
+ * transaction-level identity token?  Only the statements that end the
+ * current transaction or reset the session.
+ */
+static bool
+IdentityAllowedAfterFailure(Node *stmt)
+{
+	if (IsA(stmt, DiscardStmt))
+		return true;
+	if (IsA(stmt, TransactionStmt))
+	{
+		switch (((TransactionStmt *) stmt)->kind)
+		{
+			case TRANS_STMT_COMMIT:
+			case TRANS_STMT_ROLLBACK:
+			case TRANS_STMT_ROLLBACK_TO:
+				return true;
+			default:
+				return false;
+		}
 	}
 	return false;
 }
@@ -4809,7 +4858,8 @@ PostgresMain(const char *dbname, const char *username)
 		 * (7) process the command.  But ignore it if we're skipping till
 		 * Sync.
 		 */
-		if (ignore_till_sync && firstchar != EOF)
+		if (ignore_till_sync && firstchar != EOF &&
+			firstchar != PqMsg_SetTransactionIdentity)
 			continue;
 
 		switch (firstchar)
@@ -5108,6 +5158,30 @@ PostgresMain(const char *dbname, const char *username)
 					 * sends the next query.
 					 */
 					send_ready_for_query = true;
+				}
+				break;
+
+			case PqMsg_SetTransactionIdentity:
+				{
+					int32		ulen;
+					char	   *utoken = NULL;
+
+					ulen = pq_getmsgint(&input_message, 4);
+					if (ulen < 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_PROTOCOL_VIOLATION),
+								 errmsg("invalid identity token length")));
+					if (ulen > 0)
+						utoken = pnstrdup(pq_getmsgbytes(&input_message, ulen),
+										  ulen);
+					pq_getmsgend(&input_message);
+
+					/*
+					 * No reply: the token is checked now, and a refusal is
+					 * reported on the next statement.  Inside a transaction
+					 * block the submission itself is refused that way.
+					 */
+					set_transaction_identity_token(utoken);
 				}
 				break;
 

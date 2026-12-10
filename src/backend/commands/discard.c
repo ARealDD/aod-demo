@@ -66,10 +66,11 @@ DiscardAll(bool isTopLevel)
 	PreventInTransactionBlock(isTopLevel, "DISCARD ALL");
 
 	/*
-	 * Drop the identity context first: the session state below is reset
-	 * outside of it (a context freezes session parameters).
+	 * Drop the end user tokens first; the application credential stays.
+	 * The session state below is reset outside the context, which freezes
+	 * session parameters.
 	 */
-	clear_identity_tokens();
+	identity_discard_all();
 
 	/* Closing portals might run user-defined code, so do that first. */
 	PortalHashTableDeleteAll();

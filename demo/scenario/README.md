@@ -129,6 +129,13 @@ SELECT id, name, phone, id_number, credit_score FROM customer ORDER BY id LIMIT 
 
 带令牌的连接上，会话状态是固定的：`SET`、`RESET`、`search_path`、`SET ROLE` 都会报错，也不能建临时表、建表或经 `dblink`、`postgres_fdw` 外连（见内核的 `context-guard` 能力）。需要的参数用连接参数 `options=-c 参数=值` 或 `ALTER ROLE telecom_app SET 参数 = 值` 预先设定。
 
+### 连接池里的用法
+
+- 应用凭证（访问令牌）在连接上提交一次，之后固定：同一应用可以续期，换成另一个应用的凭证会断开连接。每个应用使用自己的登录账号，连接池按登录账号分池。
+- 用户身份按事务提交：libpq 的 `PQsetTransactionIdentity(conn, 用户令牌)` 把令牌和事务的第一条语句放在同一次往返中发出，事务结束自动解除，流水线模式下同样可用。
+- 用户令牌被拒时连接不会断开，但此后的语句都会报错（`COMMIT`、`ROLLBACK`、`DISCARD ALL` 除外），直到提交新的令牌、提交空令牌或执行 `DISCARD ALL`；不会以"只有应用身份"的方式继续执行。
+- 连接归还连接池时的 `DISCARD ALL` 只清除用户令牌，应用凭证保留。
+
 ## 与身份模型的衔接
 
 Grant 授给 8 个数据角色，谓词读取上下文中的 claim：

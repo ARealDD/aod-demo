@@ -27,6 +27,7 @@
 #define PqMsg_Sync					'S'
 #define PqMsg_Terminate				'X'
 #define PqMsg_SetIdentity			'J'
+#define PqMsg_SetTransactionIdentity	'U'
 #define PqMsg_CopyFail				'f'
 #define PqMsg_GSSResponse			'p'
 #define PqMsg_PasswordMessage		'p'

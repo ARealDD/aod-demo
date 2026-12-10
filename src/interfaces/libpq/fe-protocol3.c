@@ -1514,6 +1514,11 @@ pqGetNegotiateProtocolVersion3(PGconn *conn)
 			libpq_append_conn_error(conn, "received invalid protocol negotiation message: server reported unsupported parameter name without a \"%s\" prefix (\"%s\")", "_pq_.", conn->workBuffer.data);
 			goto failure;
 		}
+		if (strcmp(conn->workBuffer.data, "_pq_.identity") == 0)
+		{
+			libpq_append_conn_error(conn, "server does not support identity tokens");
+			goto failure;
+		}
 		libpq_append_conn_error(conn, "received invalid protocol negotiation message: server reported an unsupported parameter that was not requested (\"%s\")", conn->workBuffer.data);
 		goto failure;
 	}
@@ -2489,6 +2494,15 @@ build_startup_packet(const PGconn *conn, char *packet,
 
 	if (conn->client_encoding_initial && conn->client_encoding_initial[0])
 		ADD_STARTUP_OPTION("client_encoding", conn->client_encoding_initial);
+
+	/*
+	 * A connection that carries identity tokens declares the identity
+	 * protocol extension, so that a server without it says so instead of
+	 * running the session without the identity.
+	 */
+	if ((conn->identity_token && conn->identity_token[0]) ||
+		(conn->end_user_token && conn->end_user_token[0]))
+		ADD_STARTUP_OPTION("_pq_.identity", "1");
 
 	/* Add any environment-driven GUC settings needed */
 	for (next_eo = options; next_eo->envName; next_eo++)

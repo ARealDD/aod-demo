@@ -416,6 +416,9 @@ extern int	PQfullProtocolVersion(const PGconn *conn);
 /* Submit or clear the identity tokens carried by a connection */
 extern int	PQsetIdentity(PGconn *conn, const char *access_token,
 						  const char *end_user_token);
+/* Queue an end user token for the next transaction */
+extern int	PQsetTransactionIdentity(PGconn *conn,
+									 const char *end_user_token);
 extern int	PQserverVersion(const PGconn *conn);
 extern char *PQerrorMessage(const PGconn *conn);
 extern int	PQsocket(const PGconn *conn);

@@ -43,6 +43,7 @@
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/rsa.h>
 
 /*
  * Lifetime of the regression test tokens: about 63 years, within the int4
@@ -305,6 +306,24 @@ gen_tokens(const char *dir)
 		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
 		"\"aud\":\"aod-user\",\"sub\":\"wang\",\"roles\":[\"op_agent\"],"
 		"\"region\":\"east\"}", now, exp);
+	/* transaction-level end user tokens: another user, and a wrong azp */
+	ADD("user_li", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod-user\",\"sub\":\"li\",\"roles\":[\"analyst\"],"
+		"\"azp\":\"crm\",\"region\":\"west\"}", now, exp);
+	ADD("user_azp_other", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod-user\",\"sub\":\"wang\",\"roles\":[\"op_agent\"],"
+		"\"azp\":\"crm2\"}", now, exp);
+	/* the same application renewed, and another application */
+	ADD("access_renew", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"analyst\"],"
+		"\"client_id\":\"crm\",\"region\":\"east\"}", now + 60, exp + 60);
+	ADD("access_report", "k1", key1,
+		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
+		"\"aud\":\"aod\",\"sub\":\"report-bot\",\"roles\":[\"analyst\"],"
+		"\"client_id\":\"report\"}", now, exp);
 	ADD("access_roles_other", "k1", key1,
 		"{\"iss\":\"https://idp.example.com\",\"iat\":%ld,\"exp\":%ld,"
 		"\"aud\":\"aod\",\"sub\":\"wang\",\"roles\":[\"op_agent\"]}",
@@ -690,6 +709,88 @@ run_client(const char *conninfo)
 					printf("DEAD\n");
 					break;
 				}
+			}
+		}
+		else if (strncmp(line, "TXN ", 4) == 0)
+		{
+			/* queue a transaction-level token; no reply is awaited */
+			char	   *user_token = read_token_file(line + 4);
+			int			rc = PQsetTransactionIdentity(conn, user_token);
+
+			printf("TXN %d\n", rc);
+			free(user_token);
+		}
+		else if (strncmp(line, "PIPE ", 5) == 0)
+		{
+			/*
+			 * PIPE <token file|-> <sql>: in pipeline mode, queue the token
+			 * and the query with the extended protocol, then one Sync.
+			 */
+			char	   *path = line + 5;
+			char	   *sql = strchr(path, ' ');
+			char	   *user_token;
+			PGresult   *res;
+			bool		done = false;
+
+			if (sql == NULL)
+			{
+				printf("PIPE fail\n");
+				fflush(stdout);
+				continue;
+			}
+			*sql++ = '\0';
+			user_token = read_token_file(path);
+
+			if (!PQenterPipelineMode(conn) ||
+				!PQsetTransactionIdentity(conn, user_token) ||
+				!PQsendQueryParams(conn, sql, 0, NULL, NULL, NULL, NULL, 0) ||
+				!PQpipelineSync(conn))
+			{
+				printf("PIPE fail\n");
+				printf("ERR %s\n", first_line(PQerrorMessage(conn)));
+				free(user_token);
+				fflush(stdout);
+				continue;
+			}
+			free(user_token);
+
+			while (!done)
+			{
+				res = PQgetResult(conn);
+				if (res == NULL)
+					continue;	/* end of one query's results */
+				switch (PQresultStatus(res))
+				{
+					case PGRES_PIPELINE_SYNC:
+						done = true;
+						break;
+					case PGRES_TUPLES_OK:
+					case PGRES_COMMAND_OK:
+						printf("RES %s %d\n", status_name(PQresultStatus(res)),
+							   PQntuples(res));
+						for (int r = 0; r < PQntuples(res); r++)
+						{
+							printf("ROW ");
+							for (int c = 0; c < PQnfields(res); c++)
+								printf("%s%s", c > 0 ? "|" : "",
+									   PQgetvalue(res, r, c));
+							printf("\n");
+						}
+						break;
+					default:
+						printf("RES %s\n", status_name(PQresultStatus(res)));
+						printf("ERR %s\n", first_line(PQresultErrorMessage(res)));
+						if (PQstatus(conn) == CONNECTION_BAD)
+							done = true;
+						break;
+				}
+				PQclear(res);
+			}
+			PQexitPipelineMode(conn);
+			if (PQstatus(conn) == CONNECTION_BAD)
+			{
+				printf("DEAD\n");
+				break;
 			}
 		}
 		else if (strncmp(line, "SLEEP ", 6) == 0)

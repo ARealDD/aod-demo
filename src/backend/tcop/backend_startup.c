@@ -795,12 +795,21 @@ retry:
 									valptr),
 							 errhint("Valid values are: \"false\", 0, \"true\", 1, \"database\".")));
 			}
+			else if (strcmp(nameptr, "_pq_.identity") == 0)
+			{
+				/*
+				 * The client will submit identity tokens.  Accepting the
+				 * option is the whole negotiation: a server without this
+				 * extension reports it as unrecognized, and the client
+				 * then refuses the connection.
+				 */
+			}
 			else if (strncmp(nameptr, "_pq_.", 5) == 0)
 			{
 				/*
-				 * Any option beginning with _pq_. is reserved for use as a
-				 * protocol-level option, but at present no such options are
-				 * defined.
+				 * Any other option beginning with _pq_. is reserved for use
+				 * as a protocol-level option, but at present no such options
+				 * are defined.
 				 */
 				unrecognized_protocol_options =
 					lappend(unrecognized_protocol_options, pstrdup(nameptr));

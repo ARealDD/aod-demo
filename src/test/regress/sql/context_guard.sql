@@ -112,7 +112,8 @@ ROLLBACK;
 SELECT lo_create(0);
 SELECT lo_from_bytea(0, 'x');
 
--- DISCARD ALL is allowed: it clears the tokens
+-- DISCARD ALL is allowed: it drops the end user tokens; this connection's
+-- token is the application credential, which stays
 DISCARD ALL;
 SELECT count(*) FROM pg_context_info();
 

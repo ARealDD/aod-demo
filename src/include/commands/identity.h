@@ -15,11 +15,11 @@
 /* src/backend/commands/identity.c */
 extern void set_identity_tokens(const char *access_token,
 								const char *end_user_token);
-extern void clear_identity_tokens(void);
-extern bool get_identity_tokens(const char **access_token,
-								const char **end_user_token);
+extern void set_transaction_identity_token(const char *end_user_token);
+extern void identity_discard_all(void);
 extern void identity_statement_start(void);
-extern void identity_transaction_statement(void);
+extern void identity_transaction_statement(bool allowed_after_failure);
+extern void identity_client_transaction_start(void);
 extern void identity_transaction_end(void);
 
 extern bool identity_context_active(void);

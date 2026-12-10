@@ -844,12 +844,63 @@ PQsetIdentity(PGconn *conn, const char *access_token, const char *end_user_token
 		}
 	}
 
-	free(conn->identity_token);
+	/*
+	 * Without an access token the server keeps the application credential
+	 * of the connection, and so does the connection object (it is sent
+	 * again if the connection is reset).
+	 */
+	if (atoken != NULL)
+	{
+		free(conn->identity_token);
+		conn->identity_token = atoken;
+	}
 	free(conn->end_user_token);
-	conn->identity_token = atoken;
 	conn->end_user_token = utoken;
 
 	return sendIdentityMessage(conn);
+}
+
+/*
+ *		PQsetTransactionIdentity
+ *
+ * Queue the end user token for the next transaction on this connection.
+ * Nothing is sent until the next request; the server sends no reply, so the
+ * token travels with the transaction's first statement in one round trip,
+ * also in pipeline mode.  The token is dropped when that transaction ends.
+ * NULL (or an empty string) queues an empty submission: the next
+ * transaction carries no transaction-level token, and a previous refusal is
+ * cleared.
+ *
+ * A token the server refuses is reported on the next statement, and every
+ * statement after it fails the same way until another token (or an empty
+ * one) is submitted, or DISCARD ALL is run.
+ *
+ * Returns 1 when the message was queued, 0 otherwise.
+ */
+int
+PQsetTransactionIdentity(PGconn *conn, const char *end_user_token)
+{
+	size_t		len = end_user_token ? strlen(end_user_token) : 0;
+
+	if (!conn || conn->status != CONNECTION_OK)
+		return 0;
+
+	if (len > INT_MAX)
+	{
+		libpq_append_conn_error(conn, "identity token is too long");
+		return 0;
+	}
+
+	if (pqPutMsgStart(PqMsg_SetTransactionIdentity, conn) == EOF ||
+		pqPutInt((int) len, 4, conn) == EOF ||
+		(len > 0 && pqPutnchar(end_user_token, len, conn) == EOF) ||
+		pqPutMsgEnd(conn) == EOF)
+	{
+		libpq_append_conn_error(conn, "could not queue identity token");
+		return 0;
+	}
+
+	return 1;
 }
 
 /*
