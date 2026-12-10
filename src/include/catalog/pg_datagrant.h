@@ -39,7 +39,7 @@ CATALOG(pg_datagrant,9291,DataGrantRelationId)
 	char		dgkind;			/* DATAGRANT_KIND_xxx */
 	char		dgcmd;			/* ACL_{SELECT,INSERT,UPDATE,DELETE}_CHR for
 								 * grants, '*' for filters */
-	Oid			dgrole BKI_LOOKUP_OPT(pg_authid);	/* grantee; 0 = PUBLIC */
+	Oid			dgrole BKI_LOOKUP(pg_datarole);	/* grantee data role */
 	bool		dgexcept;		/* dgcols lists excluded columns */
 
 #ifdef CATALOG_VARLEN

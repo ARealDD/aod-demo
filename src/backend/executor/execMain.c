@@ -41,6 +41,8 @@
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/xact.h"
+#include "commands/datagrant.h"
+#include "commands/identity.h"
 #include "catalog/namespace.h"
 #include "catalog/partition.h"
 #include "commands/matview.h"
@@ -621,6 +623,17 @@ ExecCheckPermissions(List *rangeTable, List *rteperminfos,
 		RTEPermissionInfo *perminfo = lfirst_node(RTEPermissionInfo, l);
 
 		Assert(OidIsValid(perminfo->relid));
+
+		/*
+		 * A context replaces the account's table privileges for relations
+		 * governed by data grants.  Views are pass-through: what they expose
+		 * is decided by their base relations.
+		 */
+		if (identity_context_active() &&
+			(DataGrantsEnforcedOid(perminfo->relid) ||
+			 get_rel_relkind(perminfo->relid) == RELKIND_VIEW))
+			continue;
+
 		result = ExecCheckOneRelPerms(perminfo);
 		if (!result)
 		{

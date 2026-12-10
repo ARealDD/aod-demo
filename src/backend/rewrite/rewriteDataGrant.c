@@ -57,6 +57,7 @@
 #include "catalog/pg_datagrant.h"
 #include "catalog/pg_type.h"
 #include "commands/datagrant.h"
+#include "commands/identity.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -210,7 +211,7 @@ init_enforced_info(DataGrantRteInfo *info, Relation rel, Oid user_id)
 	}
 
 	info->kept = bms_copy(info->allcols);
-	info->entries = GetDataGrantsForUser(rel, user_id);
+	info->entries = GetDataGrantsForRoles(rel, get_identity_role_oids());
 	foreach_ptr(DataGrantEntry, e, info->entries)
 	{
 		if (e->qual)
@@ -270,38 +271,40 @@ ApplyDataGrants(Query *parsetree)
 			continue;
 
 		rel = table_open(rte->relid, NoLock);
-		if (RelationHasDataGrantsOnly(rel))
-		{
-			/* The result depends on the user: force re-rewrite on change */
+		user_id = rte_check_user(parsetree, rte);
+
+		/*
+		 * The result depends on the user (owner and superuser exemptions):
+		 * force re-rewrite when it changes, even if exempt right now.  The
+		 * identity context is tracked by the plan cache separately.
+		 */
+		if (DataGrantsGoverned(rel))
 			parsetree->hasRowSecurity = true;
 
-			user_id = rte_check_user(parsetree, rte);
+		if (DataGrantsEnforced(rel, user_id))
+		{
+			if (rt_index == parsetree->resultRelation &&
+				(parsetree->commandType == CMD_MERGE ||
+				 parsetree->onConflict != NULL))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("%s is not supported on table \"%s\" protected by data grants",
+								parsetree->commandType == CMD_MERGE ?
+								"MERGE" : "INSERT ... ON CONFLICT",
+								RelationGetRelationName(rel))));
 
-			if (DataGrantsEnforced(rel, user_id))
-			{
-				if (rt_index == parsetree->resultRelation &&
-					(parsetree->commandType == CMD_MERGE ||
-					 parsetree->onConflict != NULL))
-					ereport(ERROR,
-							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							 errmsg("%s is not supported on table \"%s\" protected by data grants",
-									parsetree->commandType == CMD_MERGE ?
-									"MERGE" : "INSERT ... ON CONFLICT",
-									RelationGetRelationName(rel))));
+			init_enforced_info(info, rel, user_id);
 
-				init_enforced_info(info, rel, user_id);
+			any_masks |= get_op(info, DGOP_SELECT)->has_masks;
 
-				any_masks |= get_op(info, DGOP_SELECT)->has_masks;
-
-				/*
-				 * RETURNING must also hide rows that are no longer readable
-				 * after the modification, even if no column is masked.
-				 */
-				if (rt_index == parsetree->resultRelation &&
-					parsetree->returningList != NIL &&
-					get_op(info, DGOP_SELECT)->rowqual != NULL)
-					any_masks = true;
-			}
+			/*
+			 * RETURNING must also hide rows that are no longer readable
+			 * after the modification, even if no column is masked.
+			 */
+			if (rt_index == parsetree->resultRelation &&
+				parsetree->returningList != NIL &&
+				get_op(info, DGOP_SELECT)->rowqual != NULL)
+				any_masks = true;
 		}
 		table_close(rel, NoLock);
 	}
@@ -1379,19 +1382,14 @@ pulled_up_info(pulled_up_context *ctx, int varno)
 		return NULL;
 
 	rel = table_open(rte->relid, NoLock);
-	if (RelationHasDataGrantsOnly(rel))
+	if (DataGrantsEnforced(rel, rte_check_user(ctx->parse, rte)))
 	{
-		Oid			user_id = rte_check_user(ctx->parse, rte);
+		DataGrantRteInfo *info = palloc0(sizeof(DataGrantRteInfo));
 
-		if (DataGrantsEnforced(rel, user_id))
-		{
-			DataGrantRteInfo *info = palloc0(sizeof(DataGrantRteInfo));
-
-			info->rte = rte;
-			info->rt_index = varno;
-			init_enforced_info(info, rel, user_id);
-			ctx->infos[varno] = info;
-		}
+		info->rte = rte;
+		info->rt_index = varno;
+		init_enforced_info(info, rel, rte_check_user(ctx->parse, rte));
+		ctx->infos[varno] = info;
 	}
 	table_close(rel, NoLock);
 	return ctx->infos[varno];

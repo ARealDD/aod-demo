@@ -91,8 +91,9 @@ installdirs-tests: installdirs
 ## Run tests
 ##
 
+# datagrant logs in as regress_dg_app to carry identity tokens
 REGRESS_OPTS = --dlpath=. --max-concurrent-tests=20 \
-	$(EXTRA_REGRESS_OPTS)
+	--create-role=regress_dg_app $(EXTRA_REGRESS_OPTS)
 
 check: all
 	$(pg_regress_check) $(REGRESS_OPTS) --schedule=$(srcdir)/parallel_schedule $(MAXCONNOPT) $(EXTRA_TESTS)

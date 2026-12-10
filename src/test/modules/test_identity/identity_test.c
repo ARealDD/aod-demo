@@ -11,6 +11,11 @@
  *	 now			 the time the tokens were issued (Unix epoch)
  *	 tokens.json	 a map from a scenario name to a signed token
  *
+ * "identity_test regress <dir>" writes the fixed data used by the datagrant
+ * regression test: datagrant_jwks.json and datagrant_tokens.json, access
+ * tokens valid for REGRESS_LIFETIME seconds.  Run it again (and commit the
+ * two files) when the identities used by that test change.
+ *
  * "identity_test client <conninfo>" reads commands from stdin and prints
  * results, so that a test can change the connection's tokens outside SQL
  * (the dedicated protocol message has no SQL equivalent).  Commands:
@@ -35,6 +40,12 @@
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
 
+/*
+ * Lifetime of the regression test tokens: about 63 years, within the int4
+ * max_token_lifetime of their issuer.
+ */
+#define REGRESS_LIFETIME INT64CONST(2000000000)
+
 /* lifetime of the access_short token, in seconds */
 #define SHORT_LIFETIME 20
 
@@ -45,6 +56,7 @@ static void
 usage(void)
 {
 	fprintf(stderr, "usage: identity_test gen <dir>\n");
+	fprintf(stderr, "       identity_test regress <dir>\n");
 	fprintf(stderr, "       identity_test client <conninfo>\n");
 	exit(1);
 }
@@ -374,6 +386,59 @@ gen_tokens(const char *dir)
 }
 
 /*
+ * gen_regress -- key set and long-lived access tokens for the datagrant
+ * regression test
+ *
+ * Issuer https://regress.example.com, audience "regress".  Each token names
+ * one identity (sub) and the data roles it enables.
+ */
+static void
+gen_regress(const char *dir)
+{
+	static const struct
+	{
+		const char *name;
+		const char *sub;
+		const char *roles;
+	}			identities[] =
+	{
+		{"user", "regress_dg_user", "[\"dg_user\"]"},
+		{"boss", "regress_dg_boss", "[\"dg_mgr\"]"},
+		{"none", "regress_dg_none", "[\"dg_none\"]"},
+		{"multi", "regress_dg_multi", "[\"dg_multi\"]"},
+	};
+	EVP_PKEY   *key = gen_rsa_key();
+	int64		now = (int64) time(NULL);
+	int64		exp = now + REGRESS_LIFETIME;
+	char		path[1024];
+	char		payload[1024];
+	FILE	   *fp;
+	bool		first = true;
+
+	write_jwks(dir, "datagrant_jwks.json", key, NULL);
+
+	snprintf(path, sizeof(path), "%s/datagrant_tokens.json", dir);
+	fp = fopen(path, "wb");
+	if (fp == NULL)
+	{
+		fprintf(stderr, "could not write %s: %m\n", path);
+		exit(1);
+	}
+	fprintf(fp, "{");
+	for (int i = 0; i < lengthof(identities); i++)
+	{
+		snprintf(payload, sizeof(payload),
+				 "{\"iss\":\"https://regress.example.com\","
+				 "\"iat\":" INT64_FORMAT ",\"exp\":" INT64_FORMAT ","
+				 "\"aud\":\"regress\",\"sub\":\"%s\",\"roles\":%s}",
+				 now, exp, identities[i].sub, identities[i].roles);
+		add_token(fp, &first, identities[i].name, key, "k1", payload);
+	}
+	fprintf(fp, "\n}\n");
+	fclose(fp);
+}
+
+/*
  * read_token_file -- read a token from a file; "-" means NULL
  */
 static char *
@@ -564,6 +629,11 @@ main(int argc, char **argv)
 	if (strcmp(argv[1], "gen") == 0)
 	{
 		gen_tokens(argv[2]);
+		return 0;
+	}
+	if (strcmp(argv[1], "regress") == 0)
+	{
+		gen_regress(argv[2]);
 		return 0;
 	}
 	if (strcmp(argv[1], "client") == 0)

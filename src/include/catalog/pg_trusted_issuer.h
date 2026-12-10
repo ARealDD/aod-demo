@@ -40,6 +40,7 @@ CATALOG(pg_trusted_issuer,9305,TrustedIssuerRelationId)
 	text		jwks_uri BKI_FORCE_NOT_NULL;	/* where to fetch the public keys */
 	text		aud BKI_FORCE_NOT_NULL; /* expected audience of access tokens */
 	text		claims[1];		/* claim keys copied into the context */
+	text		app_claim;		/* claim that must equal client_id; NULL = off */
 #endif
 } FormData_pg_trusted_issuer;
 

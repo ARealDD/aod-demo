@@ -108,6 +108,8 @@ typedef enum
 								 * started.  */
 	CONNECTION_AUTHENTICATING,	/* Authentication is in progress with some
 								 * external system. */
+	CONNECTION_IDENTITY,		/* Internal state: identity tokens sent,
+								 * waiting for the answer. */
 } ConnStatusType;
 
 typedef enum

@@ -50,6 +50,9 @@ tests += {
   'bd': meson.current_build_dir(),
   'regress': {
     'schedule': files('parallel_schedule'),
+    # datagrant logs in as this role to carry identity tokens; on Windows
+    # the temporary instance only admits roles named here
+    'regress_args': ['--create-role=regress_dg_app'],
     'test_kwargs': {
       'priority': 50,
       'timeout': 1000,

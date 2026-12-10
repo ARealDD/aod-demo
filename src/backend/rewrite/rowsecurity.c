@@ -37,6 +37,8 @@
 #include "access/table.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_type.h"
+#include "commands/datagrant.h"
+#include "commands/identity.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/pg_list.h"
@@ -118,6 +120,13 @@ get_row_security_policies(Query *root, RangeTblEntry *rte, int rt_index,
 	/* If this is not a normal relation, just return immediately */
 	if (rte->relkind != RELKIND_RELATION &&
 		rte->relkind != RELKIND_PARTITIONED_TABLE)
+		return;
+
+	/*
+	 * A context replaces the account's privileges on relations governed by
+	 * data grants; their row and column conditions come from the grants.
+	 */
+	if (identity_context_active() && DataGrantsEnforcedOid(rte->relid))
 		return;
 
 	perminfo = getRTEPermissionInfo(root->rteperminfos, rte);

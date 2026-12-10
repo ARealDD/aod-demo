@@ -26,6 +26,7 @@
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "commands/identity.h"
 #include "executor/executor.h"
 #include "foreign/fdwapi.h"
 #include "jit/jit.h"
@@ -894,6 +895,13 @@ subquery_planner(PlannerGlobal *glob, Query *parse, PlannerInfo *parent_root,
 		{
 			RTEPermissionInfo *perminfo;
 			bool		result;
+
+			/*
+			 * With a context, views are pass-through: what they expose is
+			 * decided by the data grants of their base relations.
+			 */
+			if (identity_context_active())
+				continue;
 
 			perminfo = getRTEPermissionInfo(parse->rteperminfos, rte);
 			result = ExecCheckOneRelPerms(perminfo);

@@ -5,7 +5,7 @@
 -- Register and view.
 SELECT pg_create_trusted_issuer('https://idp.example.com',
        'https://idp.example.com/jwks', 'aod', 'roles', 'sub', 3600,
-       ARRAY['sub', 'department', 'region']);
+       ARRAY['sub', 'department', 'region'], NULL);
  pg_create_trusted_issuer 
 --------------------------
  
@@ -22,7 +22,7 @@ SELECT iss, jwks_uri, aud, role_claim, user_claim,
 -- The user identity claim must be part of the claim list.
 SELECT pg_create_trusted_issuer('https://idp2.example.com',
        'https://idp2.example.com/jwks', 'aod', 'roles', 'sub', 3600,
-       ARRAY['department', 'region']);
+       ARRAY['department', 'region'], NULL);
 ERROR:  user identifier claim "sub" must be included in the claim list
 SELECT count(*) FROM pg_trusted_issuers;
  count 
@@ -33,22 +33,37 @@ SELECT count(*) FROM pg_trusted_issuers;
 -- iss is unique.
 SELECT pg_create_trusted_issuer('https://idp.example.com',
        'https://idp.example.com/jwks', 'aod', 'roles', 'sub', 3600,
-       ARRAY['sub']);
+       ARRAY['sub'], NULL);
 ERROR:  trusted issuer "https://idp.example.com" already exists
--- Update and remove.
+-- The application claim is optional.
 SELECT pg_alter_trusted_issuer('https://idp.example.com',
-       'https://idp.example.com/jwks2', 'aod2', 'roles', 'sub', 1800,
-       ARRAY['sub', 'region']);
+       'https://idp.example.com/jwks', 'aod', 'roles', 'sub', 3600,
+       ARRAY['sub', 'region'], 'azp');
  pg_alter_trusted_issuer 
 -------------------------
  
 (1 row)
 
-SELECT iss, jwks_uri, aud, included_claims, max_token_lifetime
+SELECT iss, app_claim FROM pg_trusted_issuers;
+           iss           | app_claim 
+-------------------------+-----------
+ https://idp.example.com | azp
+(1 row)
+
+-- Update and remove.
+SELECT pg_alter_trusted_issuer('https://idp.example.com',
+       'https://idp.example.com/jwks2', 'aod2', 'roles', 'sub', 1800,
+       ARRAY['sub', 'region'], NULL);
+ pg_alter_trusted_issuer 
+-------------------------
+ 
+(1 row)
+
+SELECT iss, jwks_uri, aud, included_claims, app_claim, max_token_lifetime
   FROM pg_trusted_issuers;
-           iss           |           jwks_uri            | aud  | included_claims | max_token_lifetime 
--------------------------+-------------------------------+------+-----------------+--------------------
- https://idp.example.com | https://idp.example.com/jwks2 | aod2 | {sub,region}    |               1800
+           iss           |           jwks_uri            | aud  | included_claims | app_claim | max_token_lifetime 
+-------------------------+-------------------------------+------+-----------------+-----------+--------------------
+ https://idp.example.com | https://idp.example.com/jwks2 | aod2 | {sub,region}    |           |               1800
 (1 row)
 
 -- Only superusers may manage the list.
@@ -62,11 +77,11 @@ SELECT count(*) FROM pg_trusted_issuers;
 
 SELECT pg_create_trusted_issuer('https://idp3.example.com',
        'https://idp3.example.com/jwks', 'aod', 'roles', 'sub', 3600,
-       ARRAY['sub']);
+       ARRAY['sub'], NULL);
 ERROR:  permission denied to manage trusted issuers
 SELECT pg_alter_trusted_issuer('https://idp.example.com',
        'https://idp.example.com/jwks2', 'aod2', 'roles', 'sub', 1800,
-       ARRAY['sub', 'region']);
+       ARRAY['sub', 'region'], NULL);
 ERROR:  permission denied to manage trusted issuers
 SELECT pg_drop_trusted_issuer('https://idp.example.com');
 ERROR:  permission denied to manage trusted issuers

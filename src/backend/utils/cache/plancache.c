@@ -61,6 +61,8 @@
 
 #include "access/transam.h"
 #include "catalog/namespace.h"
+#include "commands/datagrant.h"
+#include "commands/identity.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
@@ -93,6 +95,8 @@ static dlist_head saved_plan_list = DLIST_STATIC_INIT(saved_plan_list);
 static dlist_head cached_expression_list = DLIST_STATIC_INIT(cached_expression_list);
 
 static void ReleaseGenericPlan(CachedPlanSource *plansource);
+static void remember_identity(CachedPlanSource *plansource,
+							  MemoryContext cxt);
 static bool StmtPlanRequiresRevalidation(CachedPlanSource *plansource);
 static bool BuildingPlanRequiresSnapshot(CachedPlanSource *plansource);
 static List *RevalidateCachedQuery(CachedPlanSource *plansource,
@@ -236,9 +240,11 @@ CreateCachedPlan(RawStmt *raw_parse_tree,
 	plansource->relationOids = NIL;
 	plansource->invalItems = NIL;
 	plansource->search_path = NULL;
+	plansource->identity_id = NULL;
 	plansource->query_context = NULL;
 	plansource->rewriteRoleId = InvalidOid;
 	plansource->rewriteRowSecurity = false;
+	plansource->rewriteDataGrantsMandatory = false;
 	plansource->dependsOnRLS = false;
 	plansource->gplan = NULL;
 	plansource->is_oneshot = false;
@@ -335,9 +341,11 @@ CreateOneShotCachedPlan(RawStmt *raw_parse_tree,
 	plansource->relationOids = NIL;
 	plansource->invalItems = NIL;
 	plansource->search_path = NULL;
+	plansource->identity_id = NULL;
 	plansource->query_context = NULL;
 	plansource->rewriteRoleId = InvalidOid;
 	plansource->rewriteRowSecurity = false;
+	plansource->rewriteDataGrantsMandatory = false;
 	plansource->dependsOnRLS = false;
 	plansource->gplan = NULL;
 	plansource->is_oneshot = true;
@@ -458,6 +466,7 @@ CompleteCachedPlan(CachedPlanSource *plansource,
 		/* Update RLS info as well. */
 		plansource->rewriteRoleId = GetUserId();
 		plansource->rewriteRowSecurity = row_security;
+		plansource->rewriteDataGrantsMandatory = data_grants_mandatory;
 
 		/*
 		 * Also save the current search_path in the query_context.  (This
@@ -467,6 +476,9 @@ CompleteCachedPlan(CachedPlanSource *plansource,
 		 * commands, because this could result in catalog accesses.
 		 */
 		plansource->search_path = GetSearchPathMatcher(querytree_context);
+
+		/* and the identity context the rewrite was done under */
+		remember_identity(plansource, querytree_context);
 	}
 
 	/*
@@ -605,6 +617,23 @@ DropCachedPlan(CachedPlanSource *plansource)
 }
 
 /*
+ * remember_identity: record the content ID of the identity context that the
+ * query was rewritten under ("" when there is none).
+ *
+ * The copy lives in "cxt", the query tree's context, so it is replaced
+ * together with the rewritten query.  RevalidateCachedQuery compares it with
+ * the current content ID only while the query tree is valid.
+ */
+static void
+remember_identity(CachedPlanSource *plansource, MemoryContext cxt)
+{
+	const char *identity_id = identity_content_id();
+
+	plansource->identity_id = MemoryContextStrdup(cxt,
+												  identity_id ? identity_id : "");
+}
+
+/*
  * ReleaseGenericPlan: release a CachedPlanSource's generic plan, if any.
  */
 static void
@@ -725,6 +754,36 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 		plansource->is_valid = false;
 
 	/*
+	 * The rewritten query also depends on the identity context: the roles
+	 * and claims that data grants are judged by can change between
+	 * transactions without the database role changing.
+	 */
+	/*
+	 * data_grants_mandatory changes which tables are governed, including
+	 * tables the rewrite did not mark as depending on the role.
+	 */
+	if (plansource->is_valid &&
+		plansource->rewriteDataGrantsMandatory != data_grants_mandatory)
+	{
+		plansource->is_valid = false;
+		if (plansource->gplan)
+			plansource->gplan->is_valid = false;
+	}
+
+	if (plansource->is_valid)
+	{
+		const char *identity_id = identity_content_id();
+
+		if (strcmp(plansource->identity_id ? plansource->identity_id : "",
+				   identity_id ? identity_id : "") != 0)
+		{
+			plansource->is_valid = false;
+			if (plansource->gplan)
+				plansource->gplan->is_valid = false;
+		}
+	}
+
+	/*
 	 * If the query is currently valid, acquire locks on the referenced
 	 * objects; then check again.  We need to do it this way to cover the race
 	 * condition that an invalidation message arrives before we get the locks.
@@ -757,6 +816,7 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	plansource->relationOids = NIL;
 	plansource->invalItems = NIL;
 	plansource->search_path = NULL;
+	plansource->identity_id = NULL;
 
 	/*
 	 * Free the query_context.  We don't really expect MemoryContextDelete to
@@ -899,6 +959,7 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	/* Update RLS info as well. */
 	plansource->rewriteRoleId = GetUserId();
 	plansource->rewriteRowSecurity = row_security;
+	plansource->rewriteDataGrantsMandatory = data_grants_mandatory;
 
 	/*
 	 * Also save the current search_path in the query_context.  (This should
@@ -906,6 +967,9 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 	 * is already valid.)
 	 */
 	plansource->search_path = GetSearchPathMatcher(querytree_context);
+
+	/* and the identity context the rewrite was done under */
+	remember_identity(plansource, querytree_context);
 
 	MemoryContextSwitchTo(oldcxt);
 
@@ -961,6 +1025,15 @@ CheckCachedPlan(CachedPlanSource *plansource)
 	if (plan->is_valid && plan->dependsOnRole &&
 		plan->planRoleId != GetUserId())
 		plan->is_valid = false;
+
+	if (plan->is_valid)
+	{
+		const char *identity_id = identity_content_id();
+
+		if (strcmp(plan->identity_id ? plan->identity_id : "",
+				   identity_id ? identity_id : "") != 0)
+			plan->is_valid = false;
+	}
 
 	/*
 	 * If it appears valid, acquire locks and recheck; this is much the same
@@ -1123,6 +1196,12 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
 	 */
 	plan->planRoleId = GetUserId();
 	plan->dependsOnRole = plansource->dependsOnRLS;
+	{
+		const char *identity_id = identity_content_id();
+
+		plan->identity_id = MemoryContextStrdup(plan_context,
+												identity_id ? identity_id : "");
+	}
 	is_transient = false;
 	foreach(lc, plist)
 	{
@@ -1714,9 +1793,12 @@ CopyCachedPlan(CachedPlanSource *plansource)
 	newsource->invalItems = copyObject(plansource->invalItems);
 	if (plansource->search_path)
 		newsource->search_path = CopySearchPathMatcher(plansource->search_path);
+	if (plansource->identity_id)
+		newsource->identity_id = pstrdup(plansource->identity_id);
 	newsource->query_context = querytree_context;
 	newsource->rewriteRoleId = plansource->rewriteRoleId;
 	newsource->rewriteRowSecurity = plansource->rewriteRowSecurity;
+	newsource->rewriteDataGrantsMandatory = plansource->rewriteDataGrantsMandatory;
 	newsource->dependsOnRLS = plansource->dependsOnRLS;
 
 	newsource->gplan = NULL;

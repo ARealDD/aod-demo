@@ -69,9 +69,10 @@ $node->safe_psql(
 	CREATE DATA ROLE analyst;
 	CREATE DATA ROLE op_agent;
 	CREATE ROLE regress_reader LOGIN;
+	CREATE ROLE app LOGIN;
 	SELECT pg_create_trusted_issuer('https://idp.example.com',
 		'file://$jwks_sql', 'aod', 'roles', 'sub', 3600,
-		ARRAY['sub', 'region']);
+		ARRAY['sub', 'region'], NULL);
 });
 
 # Turn a script into the helper's input.  A line "SET a u" names token files
@@ -102,7 +103,8 @@ sub session
 {
 	my ($script, %params) = @_;
 	my $connstr = $node->connstr('postgres');
-	$connstr .= " user=$params{user}" if defined $params{user};
+	# a superuser cannot establish a context; use an ordinary login account
+	$connstr .= " user=" . (defined $params{user} ? $params{user} : 'app');
 
 	my $in = script_input($script);
 	my ($out, $err) = ('', '');
@@ -118,7 +120,8 @@ sub start_session
 {
 	my %s = (in => '', out => '', err => '');
 	$s{h} = IPC::Run::start(
-		[ 'identity_test', 'client', $node->connstr('postgres') ],
+		[ 'identity_test', 'client',
+		  $node->connstr('postgres') . ' user=app' ],
 		'<' => \$s{in}, '>' => \$s{out}, '2>' => \$s{err});
 	return \%s;
 }
@@ -232,7 +235,7 @@ like($out, qr/RES TUPLES 1\n.*SET 1\nRES TUPLES 0\n$/s,
 $out = sql(
 	'postgres', 'SELECT subject FROM pg_context_info()',
 	connstr => $node->connstr('postgres')
-	  . ' identity_token='
+	  . ' user=app identity_token='
 	  . tok('access')
 	  . ' end_user_token='
 	  . tok('user'));
@@ -326,7 +329,7 @@ like($out, qr/^CONN ok\nRES TUPLES 1\nROW 1\n$/,
 
 # A rejected token in a connection keyword fails the connection itself.
 ($ret, $stdout, $stderr) = $node->psql('postgres', 'SELECT 1',
-	connstr => $node->connstr('postgres') . ' identity_token=' . tok('badsig'));
+	connstr => $node->connstr('postgres') . ' user=app identity_token=' . tok('badsig'));
 isnt($ret, 0, 'a rejected token in identity_token fails the connection');
 like($stderr, qr/token signature does not verify/,
 	'a rejected token in identity_token: the reason is reported');
@@ -581,7 +584,7 @@ like($out,
 		'postgres', qq{
 		SELECT pg_create_trusted_issuer('https://idp.example.com',
 			'file://$jwks_sql', 'aod', 'roles', 'sub', 3600,
-			ARRAY['sub', 'region']);
+			ARRAY['sub', 'region'], NULL);
 	});
 }
 
@@ -593,9 +596,9 @@ $node->safe_psql(
 	'postgres', q{
 	CREATE TABLE id_dg (id int, region text, note text);
 	INSERT INTO id_dg VALUES (1, 'east', 'n1'), (2, 'west', 'n2'), (3, 'east', NULL);
-	GRANT SELECT ON id_dg TO regress_reader;
+	GRANT SELECT ON id_dg TO app;
 	CREATE DATA GRANT id_dg_east AS SELECT (id, region) ON id_dg
-		WHERE (region = 'east') TO regress_reader;
+		WHERE (region = 'east') TO analyst;
 	ALTER TABLE id_dg SET (data_grants_only = on);
 	CREATE ROLE regress_none LOGIN;
 	GRANT SELECT ON id_dg TO regress_none;
@@ -606,22 +609,20 @@ my $plain = session(
 	qq{
 	SQL $query
 },
-	user => 'regress_reader');
+	user => 'app');
 my $with_tokens = session(
 	qq{
 	SET access user
 	SQL $query
 },
-	user => 'regress_reader');
-is($plain, "CONN ok\nRES TUPLES 2\nROW 1|east|\nROW 3|east|\n",
-	'the data grant decides the rows and cells');
-like($with_tokens, qr/^SET 1\n/m, 'the tokens were accepted');
-$with_tokens =~ s/^SET 1\n//m;
-is($with_tokens, $plain,
-	'with and without a context, the query returns the same rows and values');
+	user => 'app');
+like($plain, qr/RES TUPLES 0\n$/,
+	'without a context a governed table yields no rows');
+like($with_tokens,
+	qr/SET 1\nRES TUPLES 2\nROW 1\|east\|\nROW 3\|east\|\n$/,
+	'the context decides rows and cells: only east rows, note masked');
 
-# The context names data roles analyst and op_agent, which have no data
-# grants: they do not widen what the role sees.
+# The context has analyst and op_agent; only analyst has a grant.
 my $none_plain = session(
 	qq{
 	SQL $query
@@ -629,12 +630,74 @@ my $none_plain = session(
 	user => 'regress_none');
 my $none_ctx = session(
 	qq{
-	SET access user
+	SET access_roles_other -
 	SQL $query
 },
 	user => 'regress_none');
-$none_ctx =~ s/^SET 1\n//m;
-is($none_ctx, $none_plain, 'roles in the context do not widen access');
+is($none_ctx, "CONN ok\nSET 1\nRES TUPLES 0\n",
+	'a context whose roles have no grant sees nothing');
+
+###########################################################################
+# Requirement: plan cache.  Cached plans follow the identity context, and
+# grant changes, within one session.
+###########################################################################
+
+$node->safe_psql(
+	'postgres', q{
+	CREATE FUNCTION id_dg_count() RETURNS bigint LANGUAGE plpgsql
+	  AS $$ BEGIN RETURN (SELECT count(*) FROM id_dg); END $$;
+});
+
+{
+	my $s = start_session();
+	step($s, qq{
+		SET access -
+		SQL PREPARE q AS SELECT id FROM id_dg ORDER BY id
+		SQL EXECUTE q
+		SQL SELECT id_dg_count()
+		SET access_roles_other -
+		SQL EXECUTE q
+		SQL SELECT id_dg_count()
+		SET access -
+		SQL EXECUTE q
+		SQL SELECT 'step1'
+	}, qr/ROW step1\n/);
+	like($s->{out},
+		qr/RES TUPLES 2\nROW 1\nROW 3\nRES TUPLES 1\nROW 2\nSET 1\nRES TUPLES 0\nRES TUPLES 1\nROW 0\nSET 1\nRES TUPLES 2\nROW 1\nROW 3\n/,
+		'prepared statements and PL/pgSQL plans follow the identity context');
+
+	# a grant change made by another session invalidates the cached plan
+	$node->safe_psql('postgres',
+		"CREATE OR REPLACE DATA GRANT id_dg_east AS SELECT (id, region) ON id_dg TO analyst"
+	);
+	$out = finish_session($s, qq{
+		SQL EXECUTE q
+	});
+	like($out, qr/ROW step1\nRES TUPLES 3\nROW 1\nROW 2\nROW 3\n$/,
+		'a cached plan follows a grant change');
+	$node->safe_psql('postgres',
+		"CREATE OR REPLACE DATA GRANT id_dg_east AS SELECT (id, region) ON id_dg WHERE (region = 'east') TO analyst"
+	);
+}
+
+###########################################################################
+# Requirement: tokens only through the protocol -- the libpq keywords also
+# apply when psql reconnects with \connect (asynchronous connection).
+###########################################################################
+
+{
+	my $uri =
+		'postgresql:///postgres?host='
+	  . $node->host
+	  . '&port='
+	  . $node->port
+	  . '&user=app&identity_token='
+	  . tok('access');
+	($ret, $stdout, $stderr) = $node->psql('postgres',
+		"\\c $uri\nSELECT subject FROM pg_context_info();");
+	$stdout =~ s/\r//g;
+	is($stdout, 'wang', '\connect with identity_token establishes a context');
+}
 
 $node->stop;
 done_testing();

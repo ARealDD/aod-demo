@@ -42,6 +42,7 @@
 #include "catalog/namespace.h"
 #include "catalog/storage.h"
 #include "commands/async.h"
+#include "commands/datagrant.h"
 #include "commands/extension.h"
 #include "commands/event_trigger.h"
 #include "commands/tablespace.h"
@@ -1701,6 +1702,16 @@ struct config_bool ConfigureNamesBool[] =
 		},
 		&row_security,
 		true,
+		NULL, NULL, NULL
+	},
+	{
+		{"data_grants_mandatory", PGC_SUSET, CLIENT_CONN_STATEMENT,
+			gettext_noop("Makes data grants the only authorization for all business tables."),
+			gettext_noop("When enabled, every business table is judged by data grants, "
+						 "not only tables marked data_grants_only.")
+		},
+		&data_grants_mandatory,
+		false,
 		NULL, NULL, NULL
 	},
 	{

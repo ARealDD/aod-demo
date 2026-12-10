@@ -33,6 +33,7 @@
 #include "catalog/pg_conversion.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_datagrant.h"
+#include "catalog/pg_datarole.h"
 #include "catalog/pg_default_acl.h"
 #include "catalog/pg_event_trigger.h"
 #include "catalog/pg_extension.h"
@@ -495,6 +496,20 @@ static const ObjectPropertyType ObjectProperty[] =
 		InvalidAttrNumber,
 		InvalidAttrNumber,
 		OBJECT_POLICY,
+		false
+	},
+	{
+		"data role",
+		DataRoleRelationId,
+		DataRoleOidIndexId,
+		DATAROLEOID,
+		DATAROLENAME,
+		Anum_pg_datarole_oid,
+		Anum_pg_datarole_drname,
+		InvalidAttrNumber,
+		InvalidAttrNumber,
+		InvalidAttrNumber,
+		-1,
 		false
 	},
 	{

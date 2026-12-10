@@ -1348,10 +1348,7 @@ pg_data_grants| SELECT d.oid,
             WHEN (d.dgkind = 'f'::"char") THEN 'FILTER'::text
             ELSE 'GRANT'::text
         END AS kind,
-        CASE
-            WHEN (d.dgrole = (0)::oid) THEN 'PUBLIC'::name
-            ELSE pg_get_userbyid(d.dgrole)
-        END AS grantee,
+    r.drname AS grantee,
         CASE d.dgcmd
             WHEN 'r'::"char" THEN 'SELECT'::text
             WHEN 'a'::"char" THEN 'INSERT'::text
@@ -1366,8 +1363,9 @@ pg_data_grants| SELECT d.oid,
           WHERE ((a.attrelid = d.dgrelid) AND (a.attnum = t.attnum))) AS cols,
     d.dgexcept AS excluded,
     pg_get_expr(d.dgqual, d.dgrelid) AS predicate
-   FROM ((pg_datagrant d
+   FROM (((pg_datagrant d
      JOIN pg_class c ON ((c.oid = d.dgrelid)))
+     JOIN pg_datarole r ON ((r.oid = d.dgrole)))
      LEFT JOIN pg_namespace n ON ((n.oid = c.relnamespace)));
 pg_data_roles| SELECT drname,
     oid
@@ -2717,6 +2715,7 @@ pg_trusted_issuers| SELECT iss,
     role_claim,
     user_claim,
     claims AS included_claims,
+    app_claim,
     maxtokenlifetime AS max_token_lifetime,
     oid
    FROM pg_trusted_issuer;

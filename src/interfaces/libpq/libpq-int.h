@@ -395,6 +395,7 @@ struct pg_conn
 	char	   *pgpassfile;		/* path to a file containing password(s) */
 	char	   *identity_token; /* access token submitted on connect */
 	char	   *end_user_token; /* end user token submitted on connect */
+	bool		identity_sent;	/* tokens sent on the current connection */
 	char	   *channel_binding;	/* channel binding mode
 									 * (require,prefer,disable) */
 	char	   *keepalives;		/* use TCP keepalives? */

@@ -33,7 +33,9 @@
 #include "catalog/pg_authid.h"
 #include "catalog/pg_datagrant.h"
 #include "catalog/pg_datarole.h"
+#include "catalog/pg_namespace.h"
 #include "commands/datagrant.h"
+#include "commands/identity.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -107,9 +109,23 @@ CreateDataGrant(CreateDataGrantStmt *stmt)
 		Oid			roleid;
 
 		if (role->roletype == ROLESPEC_PUBLIC)
-			roleid = InvalidOid;
-		else
-			roleid = get_rolespec_oid(role, false);
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR),
+					 errmsg("PUBLIC is not a data role"),
+					 errhint("Data grants are granted to data roles; create one with CREATE DATA ROLE.")));
+		if (role->roletype != ROLESPEC_CSTRING)
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR),
+					 errmsg("data grant grantee must be a data role name")));
+
+		roleid = GetSysCacheOid1(DATAROLENAME, Anum_pg_datarole_oid,
+								 CStringGetDatum(role->rolename));
+		if (!OidIsValid(roleid))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_OBJECT),
+					 errmsg("data role \"%s\" does not exist",
+							role->rolename)));
+
 		roleids = lappend_oid(roleids, roleid);
 	}
 
@@ -332,10 +348,8 @@ insert_data_grant_rows(Relation rel, List *roleids, List *privs, Node *qual,
 		ObjectAddressSet(front, DataGrantRelationId, anchoroid);
 		foreach_oid(roleid, roleids)
 		{
-			if (!OidIsValid(roleid))
-				continue;
-			ObjectAddressSet(target, AuthIdRelationId, roleid);
-			recordSharedDependencyOn(&front, &target, SHARED_DEPENDENCY_POLICY);
+			ObjectAddressSet(target, DataRoleRelationId, roleid);
+			recordDependencyOn(&front, &target, DEPENDENCY_NORMAL);
 		}
 	}
 
@@ -655,19 +669,59 @@ DataGrantPredicateUsesColumn(Oid grantoid, AttrNumber attnum)
 	return result;
 }
 
+/* database-wide switch: every business table is judged by data grants */
+bool		data_grants_mandatory = false;
+
+/*
+ * is_system_namespace -- is this a namespace whose objects stay on the
+ * ordinary permission path?
+ */
+static bool
+is_system_namespace(Oid nspid)
+{
+	char	   *nspname;
+
+	if (nspid == PG_CATALOG_NAMESPACE || nspid == PG_TOAST_NAMESPACE)
+		return true;
+
+	nspname = get_namespace_name(nspid);
+	return nspname != NULL && strcmp(nspname, "information_schema") == 0;
+}
+
+/*
+ * DataGrantsGoverned
+ *		Is "rel" governed by data grants at all?
+ *
+ * A table is governed when the database-wide switch is on, or when it
+ * carries data_grants_only.  System namespaces never are (E18).  Whether a
+ * given session is exempt is decided by DataGrantsEnforced.
+ */
+bool
+DataGrantsGoverned(Relation rel)
+{
+	if (!data_grants_mandatory && !RelationHasDataGrantsOnly(rel))
+		return false;
+	if (is_system_namespace(rel->rd_rel->relnamespace))
+		return false;
+	return true;
+}
+
 /*
  * DataGrantsEnforced
- *		Do data grants restrict what "user_id" can do with "rel"?
+ *		Are "rel"'s data grants enforced, for a user identified by "user_id"?
  *
- * True when the table has data_grants_only set and the user is neither a
- * superuser nor the table owner (the same exemptions as row-level security
- * without FORCE).
+ * With a context nobody is exempt: the context cannot belong to a superuser,
+ * and switching to an owner (SECURITY DEFINER, views, ...) must not escape
+ * it (E14).  Without a context, superusers and the table owner are exempt;
+ * the owner exemption is provisional.
  */
 bool
 DataGrantsEnforced(Relation rel, Oid user_id)
 {
-	if (!RelationHasDataGrantsOnly(rel))
+	if (!DataGrantsGoverned(rel))
 		return false;
+	if (identity_context_active())
+		return true;
 	if (superuser_arg(user_id))
 		return false;
 	if (object_ownercheck(RelationRelationId, RelationGetRelid(rel), user_id))
@@ -676,16 +730,35 @@ DataGrantsEnforced(Relation rel, Oid user_id)
 }
 
 /*
- * GetDataGrantsForUser
- *		Return the data grants and filters of "rel" that apply to "user_id",
- *		as a list of DataGrantEntry (one per operation of a grant).
+ * DataGrantsEnforcedOid -- DataGrantsEnforced for a relation identified by OID
+ */
+bool
+DataGrantsEnforcedOid(Oid relid)
+{
+	Relation	rel;
+	bool		result;
+
+	rel = RelationIdGetRelation(relid);
+	if (rel == NULL)
+		return false;
+	result = DataGrantsEnforced(rel, GetUserId());
+	RelationClose(rel);
+	return result;
+}
+
+/*
+ * GetDataGrantsForRoles
+ *		Return the data grants and filters of "rel" whose grantee is one of
+ *		"roles", as a list of DataGrantEntry (one per operation of a grant).
  *
+ * "roles" is the set of data roles enabled by the current context; it is
+ * empty when the transaction has no context, in which case no grant applies.
  * Column sets are resolved against the current table definition (dropped
  * columns excluded); predicates have their Vars numbered 1 (the caller
  * renumbers them).
  */
 List *
-GetDataGrantsForUser(Relation rel, Oid user_id)
+GetDataGrantsForRoles(Relation rel, List *roles)
 {
 	List	   *result = NIL;
 	TupleDesc	tupdesc = RelationGetDescr(rel);
@@ -713,8 +786,7 @@ GetDataGrantsForUser(Relation rel, Oid user_id)
 		Datum		datum;
 		bool		isnull;
 
-		if (OidIsValid(form->dgrole) &&
-			!has_privs_of_role(user_id, form->dgrole))
+		if (!list_member_oid(roles, form->dgrole))
 			continue;
 
 		entry = palloc0(sizeof(DataGrantEntry));
@@ -844,6 +916,34 @@ CreateDataRole(CreateDataRoleStmt *stmt)
 }
 
 /*
+ * data_role_has_grants -- is the data role a grantee of any grant?
+ */
+static bool
+data_role_has_grants(Oid roleid)
+{
+	Relation	rel = table_open(DataGrantRelationId, AccessShareLock);
+	SysScanDesc scan;
+	HeapTuple	tup;
+	bool		found = false;
+
+	scan = systable_beginscan(rel, InvalidOid, false, NULL, 0, NULL);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_datagrant form = (Form_pg_datagrant) GETSTRUCT(tup);
+
+		if (form->dgrole == roleid)
+		{
+			found = true;
+			break;
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+
+	return found;
+}
+
+/*
  * DropDataRole -- DROP DATA ROLE [IF EXISTS]
  */
 void
@@ -877,6 +977,12 @@ DropDataRole(DropDataRoleStmt *stmt)
 							rolename)));
 			continue;
 		}
+
+		if (data_role_has_grants(((Form_pg_datarole) GETSTRUCT(tup))->oid))
+			ereport(ERROR,
+					(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
+					 errmsg("cannot drop data role \"%s\" because data grants depend on it",
+							rolename)));
 
 		CatalogTupleDelete(rel, &tup->t_self);
 		ReleaseSysCache(tup);

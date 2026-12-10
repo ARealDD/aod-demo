@@ -96,6 +96,7 @@ typedef struct TrustedIssuer
 	char	   *aud;
 	char	   *role_claim;
 	char	   *user_claim;
+	char	   *app_claim;
 	int32		max_lifetime;
 	List	   *claims;
 } TrustedIssuer;
@@ -118,8 +119,10 @@ typedef struct IdentityContext
 	char	   *issuer;
 	char	   *subject;
 	List	   *roles;
+	List	   *role_oids;		/* roles as pg_datarole OIDs */
 	List	   *claim_keys;
 	Jsonb	   *claims;
+	Jsonb	   *claims_json;	/* claims_text parsed as jsonb */
 	char	   *claims_text;
 	char	   *content_id;
 	TimestampTz expiry;
@@ -319,6 +322,11 @@ load_trusted_issuer(const char *iss, TrustedIssuer *out)
 	if (isnull)
 		goto missing;
 	out->aud = TextDatumGetCString(datum);
+
+	datum = SysCacheGetAttr(TRUSTEDISSUERISS, tup,
+							Anum_pg_trusted_issuer_app_claim, &isnull);
+	if (!isnull)
+		out->app_claim = TextDatumGetCString(datum);
 
 	datum = SysCacheGetAttr(TRUSTEDISSUERISS, tup,
 							Anum_pg_trusted_issuer_claims, &isnull);
@@ -956,8 +964,18 @@ build_claims_text(Jsonb *payload, List *keys)
 	sorted = sorted_list_array(keys, &n);
 	for (i = 0; i < n; i++)
 	{
-		JsonbValue *v = jsonb_lookup(payload, sorted[i]);
+		JsonbValue *v;
 
+		/*
+		 * exp, iat and jti differ between tokens that describe the same
+		 * identity; they never enter the context, even when listed.
+		 */
+		if (strcmp(sorted[i], "exp") == 0 ||
+			strcmp(sorted[i], "iat") == 0 ||
+			strcmp(sorted[i], "jti") == 0)
+			continue;
+
+		v = jsonb_lookup(payload, sorted[i]);
 		if (v == NULL)
 			continue;
 		if (!first)
@@ -1090,6 +1108,23 @@ build_identity_context(const char *access_token, const char *end_user_token)
 	if (!load_trusted_issuer(effective->iss, &effective_issuer))
 		IDENTITY_REJECT("issuer \"%s\" is not trusted", effective->iss);
 
+	/*
+	 * The two tokens must belong to the same application: when the issuer
+	 * configures an application claim, the end user token has to name the
+	 * access token's client.
+	 */
+	if (have_access && have_user && effective_issuer.app_claim != NULL)
+	{
+		char	   *app = NULL;
+
+		if (!jsonb_get_string(user.payload, effective_issuer.app_claim,
+							  &app) ||
+			access.client_id == NULL ||
+			strcmp(app, access.client_id) != 0)
+			IDENTITY_REJECT("end user token application claim \"%s\" does not match the access token",
+							effective_issuer.app_claim);
+	}
+
 	expiry = effective->expiry;
 	if (have_access && have_user)
 		expiry = Min(access.expiry, user.expiry);
@@ -1115,6 +1150,17 @@ build_identity_context(const char *access_token, const char *end_user_token)
 	if (have_user)
 		add_roles(&current_identity.roles, user.roles);
 
+	foreach(lc, current_identity.roles)
+	{
+		Oid			roleoid;
+
+		roleoid = GetSysCacheOid1(DATAROLENAME, Anum_pg_datarole_oid,
+								  CStringGetDatum((char *) lfirst(lc)));
+		if (OidIsValid(roleoid))
+			current_identity.role_oids =
+				lappend_oid(current_identity.role_oids, roleoid);
+	}
+
 	foreach(lc, effective_issuer.claims)
 		current_identity.claim_keys =
 			lappend(current_identity.claim_keys, pstrdup(lfirst(lc)));
@@ -1122,6 +1168,7 @@ build_identity_context(const char *access_token, const char *end_user_token)
 	current_identity.claims = jsonb_copy(effective->payload);
 	current_identity.claims_text = build_claims_text(effective->payload,
 													 effective_issuer.claims);
+	current_identity.claims_json = jsonb_parse(current_identity.claims_text);
 	current_identity.content_id = content_id_of(build_canonical(&current_identity));
 
 	MemoryContextSwitchTo(oldcxt);
@@ -1156,7 +1203,16 @@ set_identity_tokens(const char *access_token, const char *end_user_token)
 	identity_end_user_token = have_user ? pstrdup(end_user_token) : NULL;
 	MemoryContextSwitchTo(oldcxt);
 
+	/*
+	 * Everything below may read the catalogs, so it runs in a transaction of
+	 * its own; the message is only accepted outside a transaction block.
+	 */
 	StartTransactionCommand();
+
+	/* a superuser session is the maintenance path; it carries no context */
+	if (superuser())
+		IDENTITY_REJECT("identity tokens cannot be used by a superuser");
+
 	build_identity_context(identity_access_token, identity_end_user_token);
 	CommitTransactionCommand();
 }
@@ -1276,6 +1332,11 @@ fill_issuer_values(Oid oid, Datum *values, bool *nulls,
 	values[Anum_pg_trusted_issuer_maxtokenlifetime - 1] =
 		Int32GetDatum(PG_GETARG_INT32(5));
 	values[Anum_pg_trusted_issuer_claims - 1] = PG_GETARG_DATUM(6);
+
+	if (PG_ARGISNULL(7))
+		nulls[Anum_pg_trusted_issuer_app_claim - 1] = true;
+	else
+		values[Anum_pg_trusted_issuer_app_claim - 1] = PG_GETARG_DATUM(7);
 }
 
 /*
@@ -1451,6 +1512,112 @@ void
 identity_transaction_end(void)
 {
 	context_in_xact = false;
+}
+
+/*
+ * identity_context_active -- does the current transaction have a context?
+ */
+bool
+identity_context_active(void)
+{
+	return context_in_xact && current_identity.active;
+}
+
+/*
+ * get_identity_role_oids -- the data roles enabled by the current context
+ *
+ * Returns NIL when the transaction has no context.
+ */
+List *
+get_identity_role_oids(void)
+{
+	if (!identity_context_active())
+		return NIL;
+	return current_identity.role_oids;
+}
+
+/*
+ * identity_content_id -- content ID of the tokens on this connection
+ *
+ * The ID is known as soon as tokens have been submitted, whether or not the
+ * current transaction has a context; it is NULL when no tokens are set.
+ */
+const char *
+identity_content_id(void)
+{
+	if (!current_identity.active)
+		return NULL;
+	return current_identity.content_id;
+}
+
+/*
+ * context_claims -- the claims included in the current transaction's
+ * context, or NULL when there is no context
+ */
+static Jsonb *
+context_claims(void)
+{
+	if (!context_in_xact || !current_identity.active)
+		return NULL;
+	return current_identity.claims_json;
+}
+
+/*
+ * pg_claim_text -- a claim of the current context, like "claims ->> key"
+ *
+ * Strings are returned unquoted; other JSON values are returned as their
+ * JSON text; a missing claim or no context gives NULL.
+ */
+Datum
+pg_claim_text(PG_FUNCTION_ARGS)
+{
+	Jsonb	   *claims = context_claims();
+	JsonbValue *v;
+	char	   *key;
+
+	if (claims == NULL)
+		PG_RETURN_NULL();
+
+	key = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	v = jsonb_lookup(claims, key);
+	pfree(key);
+
+	if (v == NULL || v->type == jbvNull)
+		PG_RETURN_NULL();
+
+	if (v->type == jbvString)
+		PG_RETURN_TEXT_P(cstring_to_text_with_len(v->val.string.val,
+												  v->val.string.len));
+
+	{
+		Jsonb	   *jb = JsonbValueToJsonb(v);
+		char	   *out = JsonbToCString(NULL, &jb->root, VARSIZE(jb));
+
+		PG_RETURN_TEXT_P(cstring_to_text(out));
+	}
+}
+
+/*
+ * pg_claim_json -- a claim of the current context, like "claims -> key"
+ */
+Datum
+pg_claim_json(PG_FUNCTION_ARGS)
+{
+	Jsonb	   *claims = context_claims();
+	JsonbValue *v;
+	char	   *key;
+
+	if (claims == NULL)
+		PG_RETURN_NULL();
+
+	key = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	v = jsonb_lookup(claims, key);
+	pfree(key);
+
+	if (v == NULL || v->type == jbvNull)
+		PG_RETURN_NULL();
+
+	PG_RETURN_JSONB_P(JsonbValueToJsonb(v));
 }
 
 /*

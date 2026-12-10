@@ -46,6 +46,7 @@ CREATE VIEW pg_trusted_issuers AS
         role_claim,
         user_claim,
         claims AS included_claims,
+        app_claim,
         maxtokenlifetime AS max_token_lifetime,
         oid
     FROM pg_trusted_issuer;
@@ -135,12 +136,7 @@ CREATE VIEW pg_data_grants AS
             ELSE
                 'GRANT'
         END AS kind,
-        CASE
-            WHEN D.dgrole = 0 THEN
-                'PUBLIC'
-            ELSE
-                pg_catalog.pg_get_userbyid(D.dgrole)
-        END AS grantee,
+        R.drname AS grantee,
         CASE D.dgcmd
             WHEN 'r' THEN 'SELECT'
             WHEN 'a' THEN 'INSERT'
@@ -156,6 +152,7 @@ CREATE VIEW pg_data_grants AS
         pg_catalog.pg_get_expr(D.dgqual, D.dgrelid) AS predicate
     FROM pg_catalog.pg_datagrant D
     JOIN pg_catalog.pg_class C ON (C.oid = D.dgrelid)
+    JOIN pg_catalog.pg_datarole R ON (R.oid = D.dgrole)
     LEFT JOIN pg_catalog.pg_namespace N ON (N.oid = C.relnamespace);
 
 CREATE VIEW pg_rules AS

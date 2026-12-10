@@ -20,4 +20,8 @@ extern void identity_statement_start(void);
 extern void identity_transaction_statement(void);
 extern void identity_transaction_end(void);
 
+extern bool identity_context_active(void);
+extern List *get_identity_role_oids(void);
+extern const char *identity_content_id(void);
+
 #endif							/* IDENTITY_H */

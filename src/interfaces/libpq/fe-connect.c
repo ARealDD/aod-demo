@@ -506,6 +506,7 @@ static int	parseServiceFile(const char *serviceFile,
 							 PQExpBuffer errorMessage,
 							 bool *group_found);
 static char *pwdfMatchesString(char *buf, const char *token);
+static int	putIdentityMessage(PGconn *conn);
 static int	sendIdentityMessage(PGconn *conn);
 static char *passwordFromFile(const char *hostname, const char *port, const char *dbname,
 							  const char *username, const char *pgpassfile);
@@ -542,6 +543,9 @@ pqDropConnection(PGconn *conn, bool flushInput)
 	if (conn->sock != PGINVALID_SOCKET)
 		closesocket(conn->sock);
 	conn->sock = PGINVALID_SOCKET;
+
+	/* A new connection has to submit its identity tokens again */
+	conn->identity_sent = false;
 
 	/* Optionally discard any unread data */
 	if (flushInput)
@@ -2904,10 +2908,6 @@ pqConnectDBComplete(PGconn *conn)
 		switch (flag)
 		{
 			case PGRES_POLLING_OK:
-				if (!conn->cancelRequest &&
-					(conn->identity_token || conn->end_user_token) &&
-					!sendIdentityMessage(conn))
-					return 0;
 				return 1;		/* success! */
 
 			case PGRES_POLLING_READING:
@@ -3035,6 +3035,7 @@ PQconnectPoll(PGconn *conn)
 		case CONNECTION_GSS_STARTUP:
 		case CONNECTION_CHECK_TARGET:
 		case CONNECTION_AUTHENTICATING:
+		case CONNECTION_IDENTITY:
 			break;
 
 		default:
@@ -4573,6 +4574,24 @@ keep_going:						/* We will come back to here until there is
 					}
 				}
 
+				/*
+				 * Submit the identity tokens, if any, before reporting the
+				 * connection as ready.  The answer is collected in the
+				 * CONNECTION_IDENTITY state, so that asynchronous callers of
+				 * PQconnectPoll (psql's \connect, for one) get the same
+				 * behavior as PQconnectdb.
+				 */
+				if (!conn->cancelRequest && !conn->identity_sent &&
+					(conn->identity_token || conn->end_user_token))
+				{
+					if (!putIdentityMessage(conn))
+						goto error_return;
+					conn->identity_sent = true;
+					conn->asyncStatus = PGASYNC_BUSY;
+					conn->status = CONNECTION_IDENTITY;
+					goto keep_going;
+				}
+
 				/* Don't hold onto any OAuth tokens longer than necessary. */
 				pqClearOAuthToken(conn);
 
@@ -4742,6 +4761,50 @@ keep_going:						/* We will come back to here until there is
 
 				/* Try next host. */
 				conn->try_next_host = true;
+				goto keep_going;
+			}
+
+		case CONNECTION_IDENTITY:
+			{
+				int			flushed;
+
+				/* finish sending the message if the socket was full */
+				flushed = pqFlush(conn);
+				if (flushed < 0)
+					goto error_return;
+				if (flushed > 0)
+					return PGRES_POLLING_WRITING;
+
+				/*
+				 * Wait for ReadyForQuery, preceded by an error if the server
+				 * refuses the tokens.  As for CONNECTION_CHECK_STANDBY, the
+				 * status must be CONNECTION_OK while consuming results.
+				 */
+				conn->status = CONNECTION_OK;
+				if (!PQconsumeInput(conn))
+					goto error_return;
+
+				while (!PQisBusy(conn))
+				{
+					res = PQgetResult(conn);
+					if (res == NULL)
+						break;
+					if (PQresultStatus(res) != PGRES_COMMAND_OK)
+					{
+						/* the error text is already in conn->errorMessage */
+						PQclear(res);
+						goto error_return;
+					}
+					PQclear(res);
+				}
+
+				if (PQisBusy(conn))
+				{
+					conn->status = CONNECTION_IDENTITY;
+					return PGRES_POLLING_READING;
+				}
+
+				conn->status = CONNECTION_CHECK_TARGET;
 				goto keep_going;
 			}
 
@@ -5291,23 +5354,19 @@ release_conn_addrinfo(PGconn *conn)
 }
 
 /*
- * sendIdentityMessage
- *	 - Send the connection's identity tokens and wait for the answer.
+ * putIdentityMessage
+ *	 - Queue the SetIdentity message carrying the connection's tokens.
  *
- * The server answers with ReadyForQuery, preceded by ErrorResponse if it
- * refuses the message.  Rejected tokens end the connection on the server
- * side.  Returns 1 on success, 0 on failure; on a send failure the
- * connection is marked bad.
+ * Returns 1 on success, 0 on failure (with the reason in errorMessage).
+ * The caller flushes the output buffer.
  */
 static int
-sendIdentityMessage(PGconn *conn)
+putIdentityMessage(PGconn *conn)
 {
 	const char *atoken = conn->identity_token;
 	const char *utoken = conn->end_user_token;
 	size_t		alen = atoken ? strlen(atoken) : 0;
 	size_t		ulen = utoken ? strlen(utoken) : 0;
-	PGresult   *res;
-	bool		ok = true;
 
 	if (alen > INT_MAX || ulen > INT_MAX)
 	{
@@ -5320,10 +5379,32 @@ sendIdentityMessage(PGconn *conn)
 		(alen > 0 && pqPutnchar(atoken, alen, conn) == EOF) ||
 		pqPutInt((int) ulen, 4, conn) == EOF ||
 		(ulen > 0 && pqPutnchar(utoken, ulen, conn) == EOF) ||
-		pqPutMsgEnd(conn) == EOF ||
-		pqFlush(conn) < 0)
+		pqPutMsgEnd(conn) == EOF)
 	{
 		libpq_append_conn_error(conn, "could not send identity tokens");
+		return 0;
+	}
+
+	return 1;
+}
+
+/*
+ * sendIdentityMessage
+ *	 - Send the connection's identity tokens and wait for the answer.
+ *
+ * Used on an established connection.  The server answers with
+ * ReadyForQuery, preceded by ErrorResponse if it refuses the message.
+ * Rejected tokens end the connection on the server side.  Returns 1 on
+ * success, 0 on failure; on a send failure the connection is marked bad.
+ */
+static int
+sendIdentityMessage(PGconn *conn)
+{
+	PGresult   *res;
+	bool		ok = true;
+
+	if (!putIdentityMessage(conn) || pqFlush(conn) < 0)
+	{
 		conn->status = CONNECTION_BAD;
 		return 0;
 	}
